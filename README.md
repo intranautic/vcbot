@@ -196,6 +196,22 @@ package, with the vendored WhisperStreaming code excluded.
 back out of `pyproject.toml` at build time, so it cannot drift. `pyproject.toml`
 remains authoritative and hatchling remains the build backend.
 
+### Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `master` and on pull requests:
+
+- **lint** — ruff over `vcbot/` and `setup.py`.
+- **test** — the unit tests, the console script and `python -m vcbot` on Python
+  3.11, 3.12 and 3.13.
+- **package** — builds the sdist and wheel, installs each into a throwaway
+  environment, then checks the wheel layout (no tests, vendored `LICENSE`
+  present, `vcbot = vcbot.cli:main`) and that `setup.py` reports the same name
+  and version as the package.
+
+Pushing a `v*` tag runs `.github/workflows/release.yml`, which refuses to
+publish unless the tag matches `vcbot/__init__.py`, then attaches the built
+artefacts to a GitHub release.
+
 ## Code layout
 
 Everything below lives in the `vcbot/` package.

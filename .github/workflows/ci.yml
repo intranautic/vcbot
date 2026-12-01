@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  # A new push to the same branch supersedes the previous run.
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Create environment
+        run: uv venv --python 3.13
+
+      - name: Install ruff
+        run: uv pip install "ruff>=0.6"
+
+      - name: ruff check
+        run: .venv/bin/ruff check vcbot setup.py
+
+  test:
+    name: test ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: ${{ matrix.python-version }}
+
+      # discord-native-voice and the ffmpeg-backed playback path both dlopen
+      # these; importing the package should not depend on them, but the test
+      # run exercises the same modules the console script loads.
+      - name: System libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libopus0 ffmpeg
+
+      - name: Create environment
+        run: uv venv --python ${{ matrix.python-version }}
+
+      - name: Install project
+        run: uv pip install -e ".[dev]"
+
+      - name: Unit tests
+        run: .venv/bin/python -m unittest -v vcbot.test_transcription
+
+      - name: CLI entry point
+        run: |
+          .venv/bin/vcbot --version
+          .venv/bin/vcbot --help > /dev/null
+          .venv/bin/python -m vcbot --help > /dev/null
+
+  package:
+    name: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Install the wheel into a clean environment
+        run: |
+          uv venv .build-venv --python 3.13
+          uv pip install --python .build-venv/bin/python --no-deps dist/*.whl
+          .build-venv/bin/vcbot --version
+          .build-venv/bin/vcbot --help > /dev/null
+
+      - name: Install the sdist too
+        run: |
+          uv venv .sdist-venv --python 3.13
+          uv pip install --python .sdist-venv/bin/python --no-deps dist/*.tar.gz
+          .sdist-venv/bin/vcbot --version
+
+      - name: Check wheel contents
+        run: |
+          .sdist-venv/bin/python - <<'EOF'
+          import glob, sys, zipfile
+
+          wheel = glob.glob("dist/*.whl")[0]
+          names = zipfile.ZipFile(wheel).namelist()
+          problems = []
+
+          if any("test_transcription" in name for name in names):
+              problems.append("test module shipped in the wheel")
+          if not any(name.endswith("vendor/whisper_streaming/LICENSE") for name in names):
+              problems.append("vendored LICENSE missing")
+          entry_points = [name for name in names if name.endswith("entry_points.txt")]
+          if not entry_points:
+              problems.append("no entry_points.txt")
+          elif "vcbot.cli:main" not in zipfile.ZipFile(wheel).read(entry_points[0]).decode():
+              problems.append("console script points at the wrong callable")
+
+          if problems:
+              print("::error::" + "; ".join(problems))
+              sys.exit(1)
+          print(f"{wheel}: {len(names)} files, layout ok")
+          EOF
+
+      - name: Check setup.py agrees with pyproject.toml
+        run: |
+          uv venv .legacy-venv --python 3.13
+          uv pip install --python .legacy-venv/bin/python --no-deps setuptools
+          version=$(.legacy-venv/bin/python setup.py --version 2>/dev/null)
+          name=$(.legacy-venv/bin/python setup.py --name 2>/dev/null)
+          expected=$(.sdist-venv/bin/python -c "import vcbot; print(vcbot.__version__)")
+          echo "setup.py: $name $version (package reports $expected)"
+          test "$name" = "vcbot"
+          test "$version" = "$expected"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

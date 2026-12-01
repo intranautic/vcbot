@@ -1,0 +1,75 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to release (must already exist), e.g. v0.1.0"
+        required: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  release:
+    name: build and publish artefacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          python-version: "3.13"
+
+      - name: Resolve the tag
+        id: tag
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Check the tag matches the package version
+        run: |
+          declared=$(python3 -c "import re, pathlib; print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('vcbot/__init__.py').read_text()).group(1))")
+          echo "tag: ${{ steps.tag.outputs.version }}, package: $declared"
+          test "${{ steps.tag.outputs.version }}" = "$declared" || {
+            echo "::error::tag ${{ steps.tag.outputs.tag }} does not match vcbot/__init__.py ($declared)"
+            exit 1
+          }
+
+      - name: Build
+        run: uv build
+
+      - name: Smoke test the wheel
+        run: |
+          uv venv .build-venv --python 3.13
+          uv pip install --python .build-venv/bin/python --no-deps dist/*.whl
+          .build-venv/bin/vcbot --version
+          .build-venv/bin/vcbot --help > /dev/null
+
+      - name: Publish the GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* \
+              --title "vcbot ${TAG#v}" \
+              --generate-notes \
+              --verify-tag
+          fi

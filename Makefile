@@ -48,5 +48,5 @@ check: build legacy ## Install the wheel in a scratch environment and run the en
 	rm -rf .build-venv
 
 clean: ## Remove build artefacts and caches
-	rm -rf dist build .ruff_cache .build-venv
+	rm -rf dist build .ruff_cache .build-venv *.egg-info
 	find . -path ./.venv -prune -o -name __pycache__ -type d -prune -exec rm -rf {} +
