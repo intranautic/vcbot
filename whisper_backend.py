@@ -1,0 +1,208 @@
+"""Local WhisperStreaming inference and CUDA memory accounting."""
+
+import ctypes
+from importlib.metadata import PackageNotFoundError, files
+import logging
+import sys
+from types import SimpleNamespace
+
+import ctranslate2
+from faster_whisper import WhisperModel, available_models
+
+import config
+from vendor.whisper_streaming.whisper_online import FasterWhisperASR, OnlineASRProcessor
+
+
+log = logging.getLogger(__name__)
+
+GIB = 1024**3
+# Retain the conservative per-instance admission estimates, in GiB.
+WHISPER_VRAM_GIB = {"tiny": 1, "base": 1, "small": 1, "medium": 2, "large": 3, "turbo": 2}
+
+
+class WhisperBackendError(RuntimeError):
+    pass
+
+
+class WhisperMemoryError(WhisperBackendError):
+    pass
+
+
+def model_vram_bytes(name):
+    family = name.removeprefix("distil-").split(".", 1)[0].split("-", 1)[0]
+    if name.endswith("turbo"):
+        family = "turbo"
+    return WHISPER_VRAM_GIB.get(family, max(WHISPER_VRAM_GIB.values())) * GIB
+
+
+def _cuda_result(driver, result):
+    status, *values = result
+    if status != driver.CUresult.CUDA_SUCCESS:
+        raise WhisperMemoryError(f"Could not query CUDA memory ({status.name}). Check the NVIDIA driver.")
+    return values
+
+
+class CudaMemoryBudget:
+    def __init__(self, percent):
+        from cuda.bindings import driver
+
+        self.driver = driver
+        self.device = "cuda:0"  # CTranslate2's first visible GPU.
+        self.percent = percent
+        _cuda_result(driver, driver.cuInit(0))
+        self._device, = _cuda_result(driver, driver.cuDeviceGet(0))
+
+    def _allocator_usage(self):
+        driver = self.driver
+        status, pool = driver.cuDeviceGetMemPool(self._device)
+        if status == driver.CUresult.CUDA_ERROR_NOT_SUPPORTED:
+            return 0, 0  # Count all current device usage conservatively.
+        _cuda_result(driver, (status, pool))
+        attr = driver.CUmemPool_attribute
+        used, = _cuda_result(driver, driver.cuMemPoolGetAttribute(pool, attr.CU_MEMPOOL_ATTR_USED_MEM_CURRENT))
+        reserved, = _cuda_result(driver, driver.cuMemPoolGetAttribute(pool, attr.CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT))
+        return int(used), int(reserved)
+
+    def allows(self, estimated_bytes):
+        driver = self.driver
+        context, = _cuda_result(driver, driver.cuDevicePrimaryCtxRetain(self._device))
+        try:
+            _cuda_result(driver, driver.cuCtxPushCurrent(context))
+            try:
+                free, total = _cuda_result(driver, driver.cuMemGetInfo())
+                allocated, reserved = self._allocator_usage()
+            finally:
+                _cuda_result(driver, driver.cuCtxPopCurrent())
+        finally:
+            _cuda_result(driver, driver.cuDevicePrimaryCtxRelease(self._device))
+        # CTranslate2 uses the CUDA async allocator by default. Subtract its
+        # reclaimable pool reservation but account for allocations outside it.
+        other_usage = max(0, total - free - reserved)
+        return (other_usage + max(allocated, estimated_bytes)) * 100 <= total * self.percent
+
+    def error(self, name):
+        return WhisperMemoryError(
+            f"Whisper `{name}` does not fit within the {self.percent}% CUDA VRAM budget. "
+            "Try a smaller model or free GPU memory."
+        )
+
+
+def cuda_memory_budget():
+    settings = config.settings
+    if settings.whisper_backend == "cpu":
+        return None
+    if not ctranslate2.get_cuda_device_count():
+        if settings.whisper_backend == "cuda":
+            raise WhisperBackendError(
+                "CUDA transcription was requested, but CTranslate2 sees no CUDA GPU. "
+                "Check the driver and CUDA_VISIBLE_DEVICES, or use --whisper-backend cpu."
+            )
+        return None
+    _check_cuda_libraries()
+    return CudaMemoryBudget(settings.whisper_vram_percent)
+
+
+def _check_cuda_libraries():
+    # CTranslate2 can discover a GPU before checking the libraries it loads
+    # during inference. Catch missing libraries before accepting a recording.
+    if sys.platform == "win32":
+        libraries = (
+            ("cublas64_12.dll", None),
+            ("cudnn64_9.dll", None),
+            ("cudnn_ops64_9.dll", None),
+        )
+        options = {"winmode": 0}  # Include directories on PATH.
+    else:
+        libraries = (
+            ("libcublas.so.12", "nvidia-cublas-cu12"),
+            ("libcudnn.so.9", "nvidia-cudnn-cu12"),
+            ("libcudnn_ops.so.9", "nvidia-cudnn-cu12"),
+        )
+        options = {}
+    for library, package in libraries:
+        try:
+            try:
+                ctypes.CDLL(library, **options)
+            except OSError:
+                path = _wheel_library_path(package, library) if sys.platform == "linux" else None
+                if path is None:
+                    raise
+                # Preload by absolute path so CTranslate2 can subsequently
+                # open the same library by SONAME without LD_LIBRARY_PATH.
+                ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+        except OSError as error:
+            raise WhisperBackendError(
+                f"Could not load `{library}` ({error}). Install CUDA 12 cuBLAS and cuDNN 9 "
+                "as described in the README, or start with --whisper-backend cpu."
+            ) from error
+
+
+def _wheel_library_path(package, library):
+    try:
+        installed_files = files(package) or ()
+    except PackageNotFoundError:
+        return None
+    return next((entry.locate() for entry in installed_files if entry.name == library), None)
+
+
+class LocalWhisperASR(FasterWhisperASR):
+    def __init__(self, name, device, language=None):
+        self.device = device
+        lang = config.settings.whisper_language if language is None else language
+        super().__init__(lang, modelsize=name)
+
+    def load_model(self, modelsize=None, cache_dir=None, model_dir=None):
+        if self.device == "cpu":
+            return WhisperModel(
+                model_dir or modelsize, device="cpu", compute_type="float32",
+                download_root=cache_dir,
+            )
+        return super().load_model(modelsize, cache_dir, model_dir)
+
+
+def whisper_load(name, device, language=None):
+    log.info("Loading WhisperStreaming model %s", name)
+    try:
+        return LocalWhisperASR(name, device, language=language)
+    except RuntimeError as error:
+        if device.startswith("cuda") and "out of memory" in str(error).lower():
+            raise WhisperMemoryError(
+                f"CUDA ran out of memory loading Whisper `{name}`. Try a smaller model."
+            ) from error
+        raise
+
+
+class StreamingTranscriber:
+    """Retain a speaker's hypotheses without retaining a pooled model."""
+
+    # The processor only needs the separator when flushing pending words.
+    _unbound = SimpleNamespace(sep=FasterWhisperASR.sep)
+    _max_samples = 30 * OnlineASRProcessor.SAMPLING_RATE
+
+    def __init__(self, language=None):
+        self.language = config.normalize_whisper_language(
+            config.settings.whisper_language if language is None else language
+        )
+        self._online = OnlineASRProcessor(self._unbound)
+
+    def push(self, asr, audio):
+        output = []
+        # Upstream normally trims confirmed segments around 15 seconds.
+        # Bound the window even when it cannot find an agreed segment.
+        if self._online.buffered_samples + audio.size > self._max_samples:
+            output.append(self.finish())
+        previous_language = getattr(asr, "original_language", None)
+        asr.original_language = None if self.language == "auto" else self.language
+        self._online.asr = asr
+        try:
+            self._online.insert_audio_chunk(audio)
+            output.append(self._online.process_iter()[2])
+        finally:
+            self._online.asr = self._unbound
+            asr.original_language = previous_language
+        return "".join(output)
+
+    def finish(self):
+        text = self._online.finish()[2]
+        self._online.init()
+        return text

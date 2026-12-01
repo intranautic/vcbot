@@ -1,0 +1,10 @@
+discord.py-self[voice]==2.1.0
+faster-whisper==1.2.1
+librosa
+soundfile
+ctranslate2>=4.5,<5
+cuda-bindings>=12.8,<14; platform_system == "Linux" or platform_system == "Windows"
+scipy
+yt-dlp
+nvidia-cublas-cu12
+nvidia-cudnn-cu12

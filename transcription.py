@@ -1,0 +1,634 @@
+"""Receive Discord voice with discord.py-self 2.1 and transcribe locally."""
+
+import asyncio
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import logging
+import os
+from pathlib import Path
+import struct
+import tempfile
+import threading
+import wave
+
+import davey
+import discord
+from discord.voice_state import VoiceConnectionState
+from nacl.exceptions import CryptoError
+from nacl.secret import Aead
+import numpy as np
+from scipy.signal import resample_poly
+import config
+from whisper_backend import (
+    StreamingTranscriber, available_models, cuda_memory_budget, model_vram_bytes, whisper_load,
+)
+
+log = logging.getLogger(__name__)
+PCM_BYTES_PER_SECOND = 48000 * 2 * 2  # 48 kHz, stereo, signed 16-bit
+RTP_RESYNC_SECONDS = 5.0
+UDP_KEEPALIVE_SECONDS = 5.0
+PAUSE_CHECK_SECONDS = 0.25
+RTP_NONCE_SUFFIX = bytes(20)
+RECORDING_GAIN_DB = -6.0
+RECORDING_GAIN = 10 ** (RECORDING_GAIN_DB / 20)
+# Keep the silence gate sensitive to the same input levels after decoder gain.
+SILENCE_RMS = 0.002 * RECORDING_GAIN
+SILENCE_PEAK = 0.01 * RECORDING_GAIN
+ANALYSIS_FRAME_SAMPLES = 320  # 20 ms at Whisper's 16 kHz input rate.
+MIN_AUDIBLE_FRAMES = 3
+
+
+def stream_limit(cuda):
+    return config.settings.whisper_streams or (4 if cuda else 2)
+
+
+def worker_count():
+    """Default to the logical CPUs available to this process, capped at 32."""
+    if config.settings.whisper_workers is not None:
+        return config.settings.whisper_workers
+    if hasattr(os, "process_cpu_count"):
+        count = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count()
+    return min(32, count or 1)
+
+
+_executor = None
+_stream_pool = None
+_resources_lock = threading.Lock()
+
+
+def get_stream_pool():
+    global _stream_pool
+    with _resources_lock:
+        if _stream_pool is None:
+            budget = cuda_memory_budget()
+            _stream_pool = StreamPool(stream_limit(budget is not None), budget)
+        return _stream_pool
+
+
+def get_executor():
+    """Shared thread pool so several streams can run Whisper at once."""
+    global _executor
+    with _resources_lock:
+        if _executor is None:
+            _executor = ThreadPoolExecutor(
+                max_workers=worker_count(), thread_name_prefix="whisper"
+            )
+        return _executor
+
+
+class StreamPool:
+    """Cap Whisper instances across all models and recordings in this process."""
+
+    def __init__(self, max_streams, budget=None):
+        self.max_streams = max_streams
+        self.budget = budget
+        self.device = budget.device if budget else "cpu"
+        self._available = []
+        # Includes idle models, checked-out models, and loads in progress.
+        self._count = 0
+        self._estimated_vram = 0
+        self._cond = threading.Condition()
+
+    def _acquire(self, name):
+        needed = model_vram_bytes(name) if self.budget else 0
+        with self._cond:
+            while True:
+                matching = next((i for i, (key, _) in enumerate(self._available) if key == name), None)
+                estimated = self._estimated_vram + (needed if matching is None else 0)
+                has_slot = matching is not None or self._count < self.max_streams
+                if has_slot and (self.budget is None or self.budget.allows(estimated)):
+                    if matching is not None:
+                        return self._available.pop(matching)[1]
+                    self._count += 1
+                    self._estimated_vram = estimated
+                    break
+
+                # Drop the oldest idle model, preserving one matching instance
+                # when possible. Never evict a model during load or inference.
+                evict = 1 if matching == 0 and len(self._available) > 1 else 0
+                if evict < len(self._available):
+                    if self.budget:
+                        self._estimated_vram -= model_vram_bytes(self._available[evict][0])
+                    del self._available[evict]
+                    self._count -= 1
+                    self._cond.notify_all()
+                elif self._count > len(self._available):
+                    self._cond.wait()
+                else:
+                    raise self.budget.error(name)
+        try:
+            model = whisper_load(name, self.device)
+            with self._cond:
+                if self.budget and not self.budget.allows(self._estimated_vram):
+                    del model
+                    raise self.budget.error(name)
+            return model
+        except BaseException:
+            with self._cond:
+                self._count -= 1
+                self._estimated_vram -= needed
+                self._cond.notify_all()
+            raise
+
+    def run(self, name, operation, *args):
+        model = self._acquire(name)
+        try:
+            return operation(model, *args)
+        finally:
+            with self._cond:
+                self._available.append((name, model))
+                del model
+                self._cond.notify_all()
+
+
+class UnknownWhisperModel(ValueError):
+    pass
+
+
+def prepare_model(name):
+    choices = available_models()
+    if name not in choices:
+        raise UnknownWhisperModel(f"Unknown Whisper model. Choose one of: {', '.join(choices)}.")
+    pool = get_stream_pool()
+    return pool.run(name, lambda _: pool.device)
+
+
+def prepare_speech(pcm):
+    """Return Whisper input only when the chunk has sustained audible audio."""
+    if not pcm:
+        return None
+    frames = np.frombuffer(pcm, dtype="<i2").reshape(-1, 2)
+    mono = frames.mean(axis=1, dtype=np.float32) / 32768
+    audio = resample_poly(mono, 1, 3)  # Low-pass before converting 48 kHz to 16 kHz.
+    peak = np.max(np.abs(audio))
+    if peak < SILENCE_PEAK:
+        return None
+    complete = audio.size // ANALYSIS_FRAME_SAMPLES * ANALYSIS_FRAME_SAMPLES
+    windows = audio[:complete].reshape(-1, ANALYSIS_FRAME_SAMPLES)
+    energy = np.einsum("ij,ij->i", windows, windows)
+    if np.count_nonzero(energy >= ANALYSIS_FRAME_SAMPLES * SILENCE_RMS**2) < MIN_AUDIBLE_FRAMES:
+        return None
+    if peak < 0.1:
+        audio *= min(4.0, 0.1 / peak)
+    return audio
+
+
+def transcript_tail(channel_id, count, path=None):
+    if path is None:
+        candidates = config.settings.recordings_dir.glob(f"*-{channel_id}-*/transcript.txt")
+        path = max(candidates, key=lambda p: (p.parent.name.split("-", 1)[0], p.stat().st_mtime_ns),
+                   default=None)
+        if path is None:
+            return None
+    if count <= 0:
+        return ""
+    with path.open("rb") as transcript:
+        position = transcript.seek(0, os.SEEK_END)
+        chunks = []
+        newlines = 0
+        # Include the delimiter before the first requested line, even if the
+        # file ends with a newline. Decode only complete lines after joining.
+        while position and newlines <= count:
+            size = min(position, 8192)
+            position -= size
+            transcript.seek(position)
+            chunk = transcript.read(size)
+            chunks.append(chunk)
+            newlines += chunk.count(b"\n")
+    lines = b"".join(reversed(chunks)).split(b"\n")
+    if lines[-1] == b"":
+        lines.pop()
+    tail = b"\n".join(lines[-count:]).decode("utf-8")
+    return tail.replace("\r\n", "\n").rstrip("\r\n")
+
+
+def _recording_decoder():
+    decoder = discord.opus.Decoder()
+    # Apply headroom inside Opus, before quantizing to signed 16-bit samples.
+    decoder.set_gain(RECORDING_GAIN_DB)
+    return decoder
+
+
+@dataclass(slots=True)
+class Speaker:
+    user_id: int
+    decoder: discord.opus.Decoder | None = None
+    pcm: bytearray = field(default_factory=bytearray)
+    last_audio: float = 0
+    sequence: int | None = None
+    streaming: bool = False
+
+
+@dataclass(slots=True)
+class SpeechChunk:
+    user_id: int
+    pcm: bytearray
+    endpoint: bool
+
+
+class Recording:
+    """Own one session's files and inference queue until its last chunk is written."""
+
+    COALESCE_AFTER = 16
+    MAX_PENDING = 32
+    MAX_QUEUED_BYTES = 60 * PCM_BYTES_PER_SECOND  # Across all speakers in this call.
+
+    def __init__(self, channel, model_name, language=None):
+        self.streams = get_stream_pool()
+        self.model_name = model_name
+        self.language = config.normalize_whisper_language(
+            config.settings.whisper_language if language is None else language
+        )
+        self.parallelism = min(self.streams.max_streams, worker_count())
+        recordings_dir = config.settings.recordings_dir
+        self.chunk_bytes = config.settings.whisper_chunk_seconds * PCM_BYTES_PER_SECOND
+        self.pause_seconds = config.settings.whisper_pause_seconds
+        recordings_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.directory = Path(tempfile.mkdtemp(dir=recordings_dir, prefix=f"{stamp}-{channel.id}-"))
+        self.transcript_path = self.directory / "transcript.txt"
+        self.transcript = self.transcript_path.open("x", encoding="utf-8")
+        self.tracks = {}
+        self.pending = deque()
+        self.queued_bytes = 0
+        self.work_ready = asyncio.Event()
+        self.closing = False
+        self.speaker_streams = {}
+        self.audio_error = None
+        self.transcript_error = None
+        self.echo_transcript = True
+        self.rtp_received = 0
+        self.rtp_decoded = 0
+        self.rtp_errors = 0
+        self.last_decoded_at = None
+        self.transcript_lines = 0
+        self.transcription_errors = 0
+        self.dropped_bytes = 0
+        self.worker = asyncio.create_task(self._write_transcripts(channel))
+
+    def diagnostics(self):
+        last = "none yet"
+        if self.last_decoded_at is not None:
+            age = asyncio.get_running_loop().time() - self.last_decoded_at
+            last = f"{age:.1f}s ago"
+        return [
+            f"**Recording:** `{self.model_name}` (`{self.language}`) on `{self.streams.device}` · "
+            f"Whisper limit {self.streams.max_streams} · queued chunks {len(self.pending)} "
+            f"({self.queued_bytes / PCM_BYTES_PER_SECOND:.1f}s of audio)",
+            f"**Voice packets:** {self.rtp_received} received · {self.rtp_decoded} decoded · "
+            f"{self.rtp_errors} decode errors · last decoded {last}",
+            f"**Transcription:** {self.transcript_lines} lines written · {self.transcription_errors} errors · "
+            f"{self.dropped_bytes / PCM_BYTES_PER_SECOND:.1f}s skipped under load",
+            f"**WAV writes:** {'error' if self.audio_error else 'no errors'}",
+            f"**Transcript writes:** {'error' if self.transcript_error else 'no errors'}",
+        ]
+
+    def save_chunk(self, user_id, pcm, *, endpoint=True):
+        """Archive the PCM and transfer ownership of its buffer to the queue."""
+        if pcm:
+            try:
+                self._write_audio(user_id, pcm)
+            except (OSError, ValueError, wave.Error) as error:
+                if self.audio_error is None:
+                    log.exception("Could not save audio for user %s", user_id)
+                    self.audio_error = error
+        elif endpoint:
+            self._queue_endpoint(user_id)
+            return
+        else:
+            return
+
+        new_total = self.queued_bytes + len(pcm)
+        if new_total <= self.MAX_QUEUED_BYTES:
+            if len(self.pending) >= self.COALESCE_AFTER:
+                latest = self._last_pending(user_id)
+                if (latest is not None and not latest.endpoint
+                        and len(latest.pcm) + len(pcm) <= 2 * self.chunk_bytes):
+                    latest.pcm.extend(pcm)
+                    latest.endpoint = endpoint
+                    self.queued_bytes = new_total
+                    return
+            if len(self.pending) < self.MAX_PENDING:
+                buffer = pcm if isinstance(pcm, bytearray) else bytearray(pcm)
+                self.pending.append(SpeechChunk(user_id, buffer, endpoint))
+                self.queued_bytes = new_total
+                self.work_ready.set()
+                return
+
+        if not self.dropped_bytes:
+            log.warning("Whisper queue full; skipping transcription while continuing WAV capture")
+        self.dropped_bytes += len(pcm)
+        # Do not join audio across a gap created by overload.
+        self._queue_endpoint(user_id)
+
+    def _last_pending(self, user_id):
+        return next((chunk for chunk in reversed(self.pending) if chunk.user_id == user_id), None)
+
+    def _queue_endpoint(self, user_id):
+        latest = self._last_pending(user_id)
+        if latest is not None:
+            latest.endpoint = True
+        elif user_id in self.speaker_streams:
+            # Finalizers hold no PCM and only exist for an open stream.
+            self.pending.append(SpeechChunk(user_id, bytearray(), True))
+            self.work_ready.set()
+
+    def _write_audio(self, user_id, pcm):
+        track = self.tracks.get(user_id)
+        if track is None:
+            track = wave.open(str(self.directory / f"{user_id}.wav"), "wb")
+            track.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+            self.tracks[user_id] = track
+        track.writeframes(pcm)
+
+    async def _write_transcripts(self, channel):
+        loop = asyncio.get_running_loop()
+        executor = get_executor()
+        inflight = {}  # user_id -> transcription future; one per stream keeps lines ordered
+        with self.transcript as output:
+            while True:
+                self.work_ready.clear()
+                for user_id, future in list(inflight.items()):
+                    if not future.done():
+                        continue
+                    del inflight[user_id]
+                    try:
+                        text = future.result()
+                    except Exception:
+                        self.transcription_errors += 1
+                        log.exception("Transcription failed for user %s", user_id)
+                        continue
+                    if text:
+                        line = f"{self._speaker_name(channel, user_id)} ({user_id}): {text}"
+                        try:
+                            output.write(line + "\n")
+                            output.flush()
+                        except (OSError, UnicodeError) as error:
+                            if self.transcript_error is None:
+                                self.transcript_error = error
+                                log.exception("Could not save transcript for channel %s", channel.id)
+                        else:
+                            self.transcript_lines += 1
+                        if self.echo_transcript:
+                            try:
+                                print(line, flush=True)
+                            except (OSError, UnicodeError, ValueError):
+                                self.echo_transcript = False
+                                log.warning("Terminal output unavailable; disabling transcript echo")
+
+                self._dispatch(loop, executor, inflight)
+                if self.closing and not self.pending and not inflight:
+                    return
+                await self.work_ready.wait()
+
+    @staticmethod
+    def _speaker_name(channel, user_id):
+        if isinstance(channel, discord.DMChannel):
+            member = channel.recipient
+            if member is not None and member.id != user_id:
+                member = None
+        elif isinstance(channel, discord.GroupChannel):
+            member = discord.utils.get(channel.recipients, id=user_id)
+        else:
+            member = channel.guild.get_member(user_id)
+        return member.display_name if member else "User"
+
+    def _dispatch(self, loop, executor, inflight):
+        """Start transcription for every stream whose previous chunk has finished."""
+        while len(inflight) < self.parallelism:
+            index = next(
+                (i for i, entry in enumerate(self.pending) if entry.user_id not in inflight), None
+            )
+            if index is None:
+                return
+            entry = self.pending[index]
+            del self.pending[index]
+            self.queued_bytes -= len(entry.pcm)
+            user_id = entry.user_id
+            stream = self.speaker_streams.get(user_id)
+            if stream is None:
+                stream = StreamingTranscriber(self.language)
+            if entry.endpoint:
+                self.speaker_streams.pop(user_id, None)
+            else:
+                self.speaker_streams[user_id] = stream
+            future = loop.run_in_executor(executor, self._transcribe_chunk, stream, entry)
+            inflight[user_id] = future
+            future.add_done_callback(self._wake_worker)
+
+    def _wake_worker(self, _future):
+        self.work_ready.set()
+
+    def _transcribe_chunk(self, stream, chunk):
+        output = []
+        pcm = memoryview(chunk.pcm)
+        for start in range(0, len(pcm), self.chunk_bytes):
+            audio = prepare_speech(pcm[start:start + self.chunk_bytes])
+            if audio is not None:
+                output.append(self.streams.run(self.model_name, stream.push, audio))
+        if chunk.endpoint:
+            output.append(stream.finish())
+        return "".join(output).strip()
+
+    async def finish(self):
+        if not self.closing:
+            self.closing = True
+            for track in self.tracks.values():
+                try:
+                    track.close()
+                except (OSError, ValueError, wave.Error) as error:
+                    if self.audio_error is None:
+                        self.audio_error = error
+            # Finalize after queued audio, including speakers not dispatched yet.
+            open_users = self.speaker_streams.keys() | {entry.user_id for entry in self.pending}
+            for user_id in open_users:
+                self._queue_endpoint(user_id)
+            self.work_ready.set()
+        await asyncio.shield(self.worker)
+        if self.audio_error:
+            raise self.audio_error
+        if self.transcript_error:
+            raise self.transcript_error
+
+
+class TranscribingVoiceClient(discord.VoiceClient):
+    # Negotiate the authenticated RTP transport that our receiver implements.
+    supported_modes = ("aead_xchacha20_poly1305_rtpsize",)
+
+    def create_connection_state(self):
+        self.speakers = {}
+        self.recording = None
+        self.timer = None
+        self.finishing = None
+        self._rtp_key = None
+        self._rtp_cipher = None
+        return VoiceConnectionState(self, hook=self._voice_event)
+
+    async def _voice_event(self, ws, message):
+        op, data = message["op"], message["d"]
+        if op == ws.READY:
+            self._clear_speakers()
+        elif op == ws.SPEAKING:
+            ssrc, user_id = int(data["ssrc"]), int(data["user_id"])
+            previous = self.speakers.get(ssrc)
+            if previous is None or previous.user_id != user_id:
+                if previous:
+                    self._flush(previous)
+                self.speakers[ssrc] = Speaker(user_id)
+        elif op == ws.CLIENT_DISCONNECT:
+            user_id = int(data["user_id"])
+            for ssrc, speaker in list(self.speakers.items()):
+                if speaker.user_id == user_id:
+                    self._flush(self.speakers.pop(ssrc))
+
+    def start_recording(self, model_name, language=None):
+        if self.recording:
+            return self.recording
+        self.recording = Recording(self.channel, model_name, language=language)
+        self._next_keepalive = 0.0
+        self._keepalive_counter = 0
+        self._connection.add_socket_listener(self._receive)
+        self._recording_tick()
+        return self.recording
+
+    def _receive(self, packet):
+        # The library reads UDP on a separate thread; confine speaker state to the loop.
+        if len(packet) >= 32 and packet[0] >> 6 == 2 and packet[1] & 0x7F == 120:
+            self.loop.call_soon_threadsafe(self._decode, self.recording, packet)
+
+    def _decode(self, recording, packet):
+        if recording is None or recording is not self.recording or not self.is_connected():
+            return
+        recording.rtp_received += 1
+        sequence, _, ssrc = struct.unpack_from(">HII", packet, 2)
+        speaker = self.speakers.get(ssrc)
+        if speaker is None:
+            return
+        now = self.loop.time()
+        # After an idle gap the sender may reuse its SSRC with a new sequence.
+        # Only update the baseline once the packet authenticates and decodes.
+        if speaker.sequence is not None and now - speaker.last_audio < RTP_RESYNC_SECONDS:
+            advance = (sequence - speaker.sequence) % 65536
+            if advance == 0 or advance >= 32768:
+                return
+
+        # RTP-size mode authenticates the clear header, including the extension
+        # preamble. Extension values are inside the encrypted payload.
+        header_size = 12 + 4 * (packet[0] & 0x0F)
+        extension_size = 0
+        if packet[0] & 0x10:
+            if len(packet) < header_size + 4:
+                return
+            extension_size = 4 * int.from_bytes(packet[header_size + 2:header_size + 4], "big")
+            header_size += 4
+        if len(packet) <= header_size + 20:
+            return
+        try:
+            key = bytes(self.secret_key)
+            if key != self._rtp_key:
+                self._rtp_cipher = Aead(key)
+                self._rtp_key = key
+            nonce = packet[-4:] + RTP_NONCE_SUFFIX
+            payload = self._rtp_cipher.decrypt(packet[header_size:-4], packet[:header_size], nonce)
+            opus = payload[extension_size:]
+            if packet[0] & 0x20:
+                if not opus or not 0 < opus[-1] <= len(opus):
+                    return
+                opus = opus[:-opus[-1]]
+            if not opus or opus == b"\xf8\xff\xfe":
+                return
+            session = self._connection.dave_session
+            if self._connection.dave_protocol_version:
+                if session is None or not session.ready:
+                    return
+                opus = session.decrypt(speaker.user_id, davey.MediaType.audio, opus)
+            if speaker.decoder is None:
+                speaker.decoder = _recording_decoder()
+            pcm = speaker.decoder.decode(opus)
+        except (CryptoError, ValueError, RuntimeError, discord.opus.OpusError):
+            recording.rtp_errors += 1
+            if recording.rtp_errors == 1:
+                log.debug("First voice packet decode failure of this recording", exc_info=True)
+            return
+
+        recording.rtp_decoded += 1
+        recording.last_decoded_at = now
+        if now - speaker.last_audio >= recording.pause_seconds:
+            self._flush(speaker)
+        speaker.sequence = sequence
+        speaker.last_audio = now
+        speaker.pcm.extend(pcm)
+        if len(speaker.pcm) >= recording.chunk_bytes:
+            self._flush(speaker, endpoint=False)
+
+    def _recording_tick(self):
+        recording = self.recording
+        if recording is None:
+            return
+        now = self.loop.time()
+        try:
+            if now >= self._next_keepalive and self.is_connected():
+                # WebSocket heartbeats don't keep the voice UDP mapping open.
+                # Discord's UDP keepalive is an eight-byte counter, not RTP.
+                self._next_keepalive = now + UDP_KEEPALIVE_SECONDS
+                try:
+                    self._connection.send_packet(self._keepalive_counter.to_bytes(8, "big"))
+                except OSError:
+                    log.debug("Could not send voice UDP keepalive", exc_info=True)
+                else:
+                    self._keepalive_counter += 1
+            for speaker in self.speakers.values():
+                idle = now - speaker.last_audio
+                if (speaker.pcm or speaker.streaming) and idle >= recording.pause_seconds:
+                    self._flush(speaker)
+        finally:
+            # A failure in one flush must not stop checking for later pauses.
+            self.timer = self.loop.call_later(PAUSE_CHECK_SECONDS, self._recording_tick)
+
+    def _flush(self, speaker, *, endpoint=True):
+        if not speaker.pcm and not speaker.streaming:
+            return
+        pcm = speaker.pcm
+        speaker.pcm = bytearray()
+        speaker.streaming = not endpoint
+        self.recording.save_chunk(speaker.user_id, pcm, endpoint=endpoint)
+
+    def _clear_speakers(self):
+        for speaker in self.speakers.values():
+            self._flush(speaker)
+        self.speakers.clear()
+
+    def stop_recording(self):
+        recording = self.recording
+        if recording:
+            self._connection.remove_socket_listener(self._receive)
+            self.timer.cancel()
+            try:
+                for speaker in self.speakers.values():
+                    self._flush(speaker)
+                    speaker.sequence = None
+                    speaker.decoder = None
+            finally:
+                self.recording = None
+                self._rtp_cipher = self._rtp_key = None
+                self.finishing = self.loop.create_task(recording.finish())
+        return self.finishing
+
+    def cleanup(self):
+        try:
+            self.stop_recording()
+        finally:
+            super().cleanup()
+
+    async def disconnect(self, *, force=False):
+        try:
+            await super().disconnect(force=force)
+        finally:
+            if self.finishing:
+                await asyncio.shield(self.finishing)

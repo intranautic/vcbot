@@ -1,0 +1,230 @@
+import asyncio
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import wave
+
+import numpy as np
+
+from vendor.whisper_streaming.whisper_online import (
+    ASRBase,
+    FasterWhisperASR,
+    HypothesisBuffer,
+    OnlineASRProcessor,
+)
+import config
+import transcription as t
+import whisper_backend
+
+
+class RecordingTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        settings = replace(config.Settings(), recordings_dir=Path(root), whisper_workers=2)
+        self.enterContext(patch.object(config, "settings", settings))
+        self.pool = Mock(max_streams=2, device="cpu")
+        self.enterContext(patch.object(t, "get_stream_pool", return_value=self.pool))
+        self.channel = SimpleNamespace(id=17, guild=SimpleNamespace(get_member=lambda _: None))
+
+    async def test_overload_preserves_wav_and_silence_skips_inference(self):
+        # Run both bounds independently before yielding to the consumer.
+        for chunk_size, accepted in [(3840, 32), (10 * t.PCM_BYTES_PER_SECOND, 6)]:
+            with self.subTest(chunk_size=chunk_size):
+                recording = t.Recording(self.channel, "base")
+                pcm = bytes(chunk_size)
+                with self.assertLogs(t.log, level="WARNING"):
+                    for user_id in range(accepted + 1):
+                        recording.save_chunk(user_id, pcm)
+                self.assertEqual(recording.dropped_bytes, chunk_size)
+                self.assertEqual(recording.queued_bytes, accepted * chunk_size)
+                await asyncio.wait_for(recording.finish(), 10)
+                self.assertEqual(recording.queued_bytes, 0)
+                self.assertEqual(recording.transcript_path.read_text(), "")
+                self.assertEqual(recording.transcription_errors, 0)
+                self.pool.run.assert_not_called()
+                with wave.open(str(recording.directory / f"{accepted}.wav"), "rb") as wav:
+                    self.assertEqual(wav.getframerate(), 48000)
+                    self.assertEqual(wav.getnchannels(), 2)
+                    self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+
+    async def test_busy_speaker_does_not_block_other_speakers_or_reorder_endpoints(self):
+        entered = asyncio.Event()
+        second_finished = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        class Processor:
+            def __init__(self):
+                self.calls = 0
+
+            def push(self, _model, _audio):
+                self.calls += 1
+                return ""
+
+            def finish(self):
+                return f"{self.calls} chunks"
+
+        def run(_name, operation, audio):
+            if not entered.is_set():
+                loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise TimeoutError("test did not release first speaker")
+            else:
+                loop.call_soon_threadsafe(second_finished.set)
+            return operation(None, audio)
+
+        self.pool.run.side_effect = run
+        self.enterContext(patch.object(t, "StreamingTranscriber", Processor))
+        samples = (3000 * np.sin(np.arange(4800) * 2 * np.pi * 440 / 48000)).astype("<i2")
+        pcm = np.repeat(samples, 2).tobytes()
+        recording = t.Recording(self.channel, "base")
+        recording.save_chunk(1, pcm, endpoint=False)
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            recording.save_chunk(1, pcm, endpoint=False)
+            recording.save_chunk(1, b"", endpoint=True)
+            recording.save_chunk(1, pcm, endpoint=False)
+            recording.save_chunk(2, pcm)
+            await asyncio.wait_for(second_finished.wait(), 5)
+        finally:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(recording.finish(), recording.finish()), 10)
+        self.assertEqual(recording.transcription_errors, 0)
+        lines = recording.transcript_path.read_text().splitlines()
+        self.assertEqual([s for s in lines if "(1)" in s], ["User (1): 2 chunks", "User (1): 1 chunks"])
+        self.assertIn("User (2): 1 chunks", lines)
+        self.assertEqual(t.transcript_tail(17, 2), "\n".join(lines[-2:]))
+
+    async def test_closed_stdout_does_not_stop_transcript_worker(self):
+        recording = t.Recording(self.channel, "base")
+        with patch.object(recording, "_transcribe_chunk", return_value="speech"), \
+                patch("builtins.print", side_effect=BrokenPipeError) as echo, \
+                self.assertLogs(t.log, level="WARNING"):
+            recording.save_chunk(1, bytes(3840))
+            recording.save_chunk(1, bytes(3840))
+            await asyncio.wait_for(recording.finish(), 5)
+        echo.assert_called_once()
+        self.assertEqual(recording.transcript_lines, 2)
+        self.assertEqual(recording.transcript_path.read_text(), "User (1): speech\n" * 2)
+
+    async def test_transcript_write_error_reported_after_drain(self):
+        recording = t.Recording(self.channel, "base")
+        with patch.object(recording, "_transcribe_chunk", return_value="speech"), \
+                patch.object(recording.transcript, "write", side_effect=OSError("disk full")), \
+                patch("builtins.print") as echo, self.assertLogs(t.log, level="ERROR"):
+            recording.save_chunk(1, bytes(3840))
+            recording.save_chunk(1, bytes(3840))
+            with self.assertRaisesRegex(OSError, "disk full"):
+                await asyncio.wait_for(recording.finish(), 5)
+        lines = [call.args for call in echo.call_args_list if call.kwargs.get("flush")]
+        self.assertEqual(lines, [("User (1): speech",)] * 2)
+        self.assertEqual(recording.transcript_lines, 0)
+        self.assertEqual(recording.queued_bytes, 0)
+
+
+class WhisperOnlineTests(unittest.TestCase):
+    def test_asr_base_raises_not_implemented_error(self):
+        class DummyASR(ASRBase):
+            pass
+
+        with self.assertRaises(NotImplementedError):
+            DummyASR("en")
+
+    def test_faster_whisper_ts_words_skips_no_speech_and_none_words(self):
+        asr = FasterWhisperASR.__new__(FasterWhisperASR)
+        segments = [
+            SimpleNamespace(
+                no_speech_prob=0.95,
+                words=[SimpleNamespace(start=0.0, end=0.5, word=" noise")],
+            ),
+            SimpleNamespace(no_speech_prob=0.1, words=None),
+            SimpleNamespace(
+                no_speech_prob=0.1,
+                words=[SimpleNamespace(start=0.5, end=1.0, word=" hello")],
+            ),
+        ]
+        self.assertEqual(asr.ts_words(segments), [(0.5, 1.0, " hello")])
+
+    def test_hypothesis_buffer_prefers_longest_overlapping_ngram(self):
+        hb = HypothesisBuffer()
+        hb.commited_in_buffer.extend([(0.0, 0.4, "the"), (0.4, 0.8, "the")])
+        hb.last_commited_time = 0.8
+        hb.insert([(0.75, 0.9, "the"), (0.9, 1.1, "the"), (1.1, 1.4, "world")], offset=0.0)
+        self.assertEqual(list(hb.new), [(1.1, 1.4, "world")])
+
+    def test_online_processor_prompt_includes_last_committed_word_and_finish_is_idempotent(self):
+        class FakeASR:
+            sep = " "
+
+            def __init__(self):
+                self.prompts = []
+                self.calls = 0
+
+            def transcribe(self, audio, init_prompt=""):
+                self.prompts.append((init_prompt, len(audio)))
+                self.calls += 1
+                if self.calls == 1:
+                    return [(0.0, 1.0, "hello"), (1.0, 2.0, "there")]
+                if self.calls == 2:
+                    return [(0.0, 1.0, "hello"), (1.0, 2.0, "world")]
+                return [(0.0, 1.0, "again"), (1.0, 2.0, "friend")]
+
+            def ts_words(self, res):
+                return res
+
+            def segments_end_ts(self, _res):
+                return [1.0, 2.0]
+
+        asr = FakeASR()
+        online = OnlineASRProcessor(asr, buffer_trimming=("segment", 1))
+        chunk = np.zeros(16000, dtype=np.float32)
+
+        online.insert_audio_chunk(chunk)
+        self.assertEqual(online.process_iter(), (None, None, ""))
+        online.insert_audio_chunk(chunk)
+        # Second pass confirms "hello" (0..1s) and trims the first 1s segment.
+        self.assertEqual(online.process_iter(), (0.0, 1.0, "hello"))
+        self.assertAlmostEqual(online.buffer_time_offset, 1.0)
+        # Single committed word before buffer_time_offset must be included in prompt.
+        self.assertEqual(online.prompt()[0], "hello")
+
+        online.insert_audio_chunk(chunk)
+        online.process_iter()
+        first_finish = online.finish()
+        self.assertEqual(first_finish[2], "again friend")
+        # Calling finish() again without new audio must not emit duplicate text.
+        self.assertEqual(online.finish(), (None, None, ""))
+
+    def test_words_to_sentences_handles_single_word_sentences_and_missing_words(self):
+        tokenizer = SimpleNamespace(split=lambda text: ["Wait.", "Hello world."])
+        online = OnlineASRProcessor(
+            SimpleNamespace(sep=" "),
+            tokenizer=tokenizer,
+            buffer_trimming=("sentence", 15),
+        )
+        words = [(0.0, 0.5, "Wait."), (0.6, 1.0, "Hello"), (1.0, 1.5, "world.")]
+        self.assertEqual(
+            online.words_to_sentences(words),
+            [(0.0, 0.5, "Wait."), (0.6, 1.5, "Hello world.")],
+        )
+
+    def test_streaming_transcriber_caps_uncommitted_buffer_using_pending_samples(self):
+        transcriber = whisper_backend.StreamingTranscriber()
+        asr = SimpleNamespace(
+            sep="",
+            transcribe=lambda _audio, init_prompt="": [],
+            ts_words=lambda _res: [(0.0, 1.0, " tail")],
+            segments_end_ts=lambda _res: [1.0],
+        )
+        big = np.zeros(16 * 16000, dtype=np.float32)
+        self.assertEqual(transcriber.push(asr, big), "")
+        # Pushing past 30s flushes pending uncommitted words before transcribing the new chunk.
+        self.assertEqual(transcriber.push(asr, big), " tail")
+
+
+if __name__ == "__main__":
+    unittest.main()
