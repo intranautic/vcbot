@@ -777,11 +777,19 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
         logger.error("Command %s failed", ctx.command, exc_info=error)
 
 
+class _SkipWhisperChunkLog(logging.Filter):
+    """Drop faster-whisper's per-chunk duration line, which repeats on every inference."""
+
+    def filter(self, record):
+        return not record.getMessage().startswith("Processing audio with duration")
+
+
 if __name__ == "__main__":
     models = available_models()
     if config.settings.whisper_model not in models:
         parser.error(f"--whisper-model must be one of: {', '.join(models)}")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("faster_whisper").addFilter(_SkipWhisperChunkLog())
     if config.settings.debug:
         logger.setLevel(logging.DEBUG)
         logging.getLogger("transcription").setLevel(logging.DEBUG)

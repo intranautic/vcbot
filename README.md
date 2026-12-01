@@ -53,6 +53,7 @@ python selfbot.py --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-
 | `--tts-speed`, `--tts-pitch`, `--tts-amplitude` | `SELFBOT_TTS_SPEED`, `SELFBOT_TTS_PITCH`, `SELFBOT_TTS_AMPLITUDE` | eSpeak defaults; each `>tts` call can override them |
 | `--recordings-dir` | `SELFBOT_RECORDINGS_DIR` | `recordings/` beside `selfbot.py` |
 | `--whisper-model` | `WHISPER_MODEL` | `turbo` |
+| `--whisper-language` (`--whisper-lang`) | `WHISPER_LANGUAGE` | `en`; `auto` detects the language on every chunk |
 | `--whisper-backend` (`--whisper-device`) | `WHISPER_BACKEND` | `auto` (CUDA if visible, otherwise CPU); also accepts `cpu` and `cuda` |
 | `--whisper-streams` | `WHISPER_STREAMS` | 2 on CPU or 4 on CUDA |
 | `--whisper-workers` | `WHISPER_WORKERS` | Available logical CPUs, capped at 32 by default |
@@ -80,7 +81,7 @@ other users can invoke `@mention >tts ...`.
 | `>play <url or path>` | Play a public YouTube or SoundCloud link, or an audio file on the machine running the bot. Links use yt-dlp and FFmpeg. |
 | `>pause`, `>resume`, `>skip` | Control active playback. Recording continues independently. |
 | `>models` | List the model names accepted by `>record`, including models that download on first use. |
-| `>record [model]` | Start recording and transcribing the active call. |
+| `>record [--language <code\|auto>] [model]` | Start recording and transcribing the active call. The language defaults to the configured `en` and skips per-chunk language detection. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
 | `>stop` | Finish writing the recording and transcript without leaving voice. |
 | `>leave` | Disconnect and finish any active recording. |
@@ -132,6 +133,14 @@ total number of loaded or loading Whisper instances across all calls and
 model names in the process. The default is 2 on CPU or 4 on CUDA. Set it
 to 1 if RAM or VRAM is limited. Idle instances are reused or evicted if
 another model needs their slot.
+
+Whisper detects the spoken language separately on every chunk unless one is
+given. Set `--whisper-language es` (or `WHISPER_LANGUAGE`) to make that the
+default for every recording, or pass `>record --language es` to override it
+for one session. Use `auto` to keep detecting. Fixing the language removes
+the detection pass from each inference, and `>vc_active` and
+`>diagnostics` show the language in use. English-only models (`base.en` and
+similar) only accept `en` (or `auto`, which still transcribes as English).
 
 The transcription worker pool is sized separately, using the logical CPUs
 available to the process (at least 1 and at most 32). On CUDA, model

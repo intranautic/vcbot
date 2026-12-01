@@ -283,4 +283,10 @@ def parse_startup(parser, argv=None):
         values["recordings_dir"] = values["recordings_dir"].expanduser().absolute()
     except RuntimeError as error:
         parser.error(f"--recordings-dir: {error}")
+    # argparse only applies `type` to command-line values, not to environment
+    # defaults, so validate and canonicalize the language here as well.
+    try:
+        values["whisper_language"] = normalize_whisper_language(values["whisper_language"])
+    except ValueError as error:
+        parser.error(f"--whisper-language: {error}")
     return token, Settings(**values)

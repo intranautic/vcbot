@@ -1,5 +1,9 @@
 import asyncio
+import contextlib
 from dataclasses import replace
+import io
+import logging
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import threading
@@ -58,7 +62,8 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
 
         class Processor:
-            def __init__(self):
+            def __init__(self, language=None):
+                self.language = language
                 self.calls = 0
 
             def push(self, _model, _audio):
@@ -124,6 +129,14 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lines, [("User (1): speech",)] * 2)
         self.assertEqual(recording.transcript_lines, 0)
         self.assertEqual(recording.queued_bytes, 0)
+
+    async def test_recording_normalizes_the_requested_language(self):
+        recording = t.Recording(self.channel, "base", language="Spanish")
+        try:
+            self.assertEqual(recording.language, "es")
+            self.assertIn("`es`", recording.diagnostics()[0])
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
 
 
 class WhisperOnlineTests(unittest.TestCase):
@@ -224,6 +237,93 @@ class WhisperOnlineTests(unittest.TestCase):
         self.assertEqual(transcriber.push(asr, big), "")
         # Pushing past 30s flushes pending uncommitted words before transcribing the new chunk.
         self.assertEqual(transcriber.push(asr, big), " tail")
+
+
+class WhisperLanguageTests(unittest.TestCase):
+    def test_normalize_accepts_codes_names_and_auto(self):
+        cases = {
+            None: "auto",
+            "": "auto",
+            "auto": "auto",
+            "en": "en",
+            "EN-us": "en",
+            "Spanish": "es",
+            "zh_CN": "zh",
+            "mandarin": "zh",
+            "flemish": "nl",
+        }
+        for value, expected in cases.items():
+            with self.subTest(value=value):
+                self.assertEqual(config.normalize_whisper_language(value), expected)
+        with self.assertRaises(ValueError):
+            config.normalize_whisper_language("klingon")
+
+    def test_startup_normalizes_the_language_from_the_environment(self):
+        with patch.dict(os.environ, {"WHISPER_LANGUAGE": "Spanish"}):
+            token, settings = config.parse_startup(config.argument_parser(), ["--token", "x"])
+        self.assertEqual(token, "x")
+        self.assertEqual(settings.whisper_language, "es")
+
+    def test_startup_rejects_an_unknown_language_from_the_environment(self):
+        with patch.dict(os.environ, {"WHISPER_LANGUAGE": "klingon"}):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                config.parse_startup(config.argument_parser(), ["--token", "x"])
+
+    def test_faster_whisper_passes_the_language_instead_of_detecting_it(self):
+        asr = FasterWhisperASR.__new__(FasterWhisperASR)
+        asr.transcribe_kargs = {}
+        asr.model = Mock()
+        asr.model.transcribe.return_value = ([], None)
+        audio = np.zeros(16000, dtype=np.float32)
+
+        asr.original_language = "es"
+        self.assertEqual(asr.transcribe(audio), [])
+        self.assertEqual(asr.model.transcribe.call_args.kwargs["language"], "es")
+
+        asr.original_language = None
+        asr.transcribe(audio)
+        self.assertIsNone(asr.model.transcribe.call_args.kwargs["language"])
+
+        asr.transcribe(audio, language="auto")
+        self.assertIsNone(asr.model.transcribe.call_args.kwargs["language"])
+
+    def test_record_command_parses_a_language_override(self):
+        import selfbot
+
+        self.assertEqual(selfbot._parse_record_options("--language Spanish base"), (("base", "es"), None))
+        self.assertEqual(selfbot._parse_record_options("--lang=auto turbo"), (("turbo", "auto"), None))
+        parsed, error = selfbot._parse_record_options("--language klingon")
+        self.assertIsNone(parsed)
+        self.assertIn("Unknown Whisper language", error)
+
+    def test_streaming_transcriber_applies_and_restores_the_model_language(self):
+        class Recorder:
+            sep = ""
+            original_language = "en"
+
+            def __init__(self):
+                self.seen = []
+
+            def transcribe(self, audio, init_prompt=""):
+                self.seen.append(self.original_language)
+                return []
+
+            def ts_words(self, _res):
+                return []
+
+            def segments_end_ts(self, _res):
+                return []
+
+        audio = np.zeros(16000, dtype=np.float32)
+        asr = Recorder()
+        whisper_backend.StreamingTranscriber("French").push(asr, audio)
+        self.assertEqual(asr.seen, ["fr"])
+        # The pooled model is shared, so its language must not stay modified.
+        self.assertEqual(asr.original_language, "en")
+
+        whisper_backend.StreamingTranscriber("auto").push(asr, audio)
+        self.assertEqual(asr.seen, ["fr", None])
+        self.assertEqual(asr.original_language, "en")
 
 
 if __name__ == "__main__":
