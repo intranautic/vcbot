@@ -312,7 +312,8 @@ async def vc_active(ctx: commands.Context):
         recording = "Off"
         if voice.recording is not None:
             recording = (
-                f"Active (`{voice.recording.model_name}`, lang `{voice.recording.language}` "
+                f"Active (`{voice.recording.model_name}`, lang `{voice.recording.language}`, "
+                f"VAD {'on' if voice.recording.vad else 'off'} "
                 f"on `{voice.recording.streams.device}`)"
             )
         elif voice.finishing is not None and not voice.finishing.done():
@@ -590,14 +591,15 @@ async def models(ctx: commands.Context):
 
 
 RECORD_USAGE = (
-    f"Usage: `{COMMAND_PREFIX}record [--language <code|auto>] [model]`. "
-    f"Example: `{COMMAND_PREFIX}record --language en turbo`."
+    f"Usage: `{COMMAND_PREFIX}record [--language <code|auto>] [--vad|--no-vad] [model]`. "
+    f"Example: `{COMMAND_PREFIX}record --language en --vad turbo`."
 )
 
 
 def _parse_record_options(raw: str | None):
     model_name = None
     language = config.settings.whisper_language
+    vad = config.settings.whisper_vad
     tokens = (raw or "").strip().split()
     index = 0
     while index < len(tokens):
@@ -619,6 +621,12 @@ def _parse_record_options(raw: str | None):
             except ValueError as error:
                 return None, str(error)
             index += 1
+        elif token == "--vad":
+            vad = True
+            index += 1
+        elif token == "--no-vad":
+            vad = False
+            index += 1
         elif token.startswith("-"):
             return None, RECORD_USAGE
         elif model_name is None:
@@ -626,17 +634,17 @@ def _parse_record_options(raw: str | None):
             index += 1
         else:
             return None, RECORD_USAGE
-    return (model_name or config.settings.whisper_model, language), None
+    return (model_name or config.settings.whisper_model, language, vad), None
 
 
 @bot.command()
 async def record(ctx: commands.Context, *, model: str = None):
-    """Record with an optional override for the configured Whisper model and language."""
+    """Record with optional overrides for the configured Whisper model, language, and VAD."""
     parsed, error_message = _parse_record_options(model)
     if error_message:
         await ctx.send(error_message)
         return
-    model_name, language = parsed
+    model_name, language, vad = parsed
     if model_name.endswith(".en") and language not in ("en", "auto"):
         await ctx.send(
             f"Whisper `{model_name}` is an English-only model and cannot transcribe `{language}`. "
@@ -675,18 +683,19 @@ async def record(ctx: commands.Context, *, model: str = None):
             if not voice.is_connected() or voice_in_context(ctx) is not voice or voice.channel.id != channel_id:
                 await ctx.send("The voice connection changed while Whisper was loading. Join voice here and retry.")
                 return
-            session = voice.start_recording(model_name, language=language)
+            session = voice.start_recording(model_name, language=language, vad=vad)
             last_recorded_channel[ctx.channel.id] = voice.channel.id
             destination = voice_destination(ctx, voice.channel)
             logger.debug(
-                "Recording started (channel=%s, model=%s, language=%s, device=%s)",
-                channel_id, model_name, language, device,
+                "Recording started (channel=%s, model=%s, language=%s, vad=%s, device=%s)",
+                channel_id, model_name, language, vad, device,
             )
     finally:
         preparing_recording.pop(voice, None)
     await ctx.send(
         f"Recording audio and transcribing {destination} with Whisper `{model_name}` "
-        f"(language: `{language}`) on `{device}` (global Whisper limit: {session.streams.max_streams}). "
+        f"(language: `{language}`, VAD: {'on' if vad else 'off'}) on `{device}` "
+        f"(global Whisper limit: {session.streams.max_streams}). "
         f"Output session: `{session.directory.name}`. Use `{COMMAND_PREFIX}stop` to finish.",
     )
 

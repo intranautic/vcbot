@@ -148,7 +148,7 @@ def normalize_whisper_language(value):
 @dataclass(frozen=True)
 class Settings:
     prefix: str = ">"
-    reply_delete_after: float = 20
+    reply_delete_after: float = 60
     tts_voice: str = DEFAULT_VOICE
     tts_speed: int | None = None
     tts_pitch: int | None = None
@@ -256,9 +256,10 @@ def argument_parser():
     add("--whisper-language", "--whisper-lang", env="WHISPER_LANGUAGE", dest="whisper_language",
         type=_whisper_language, metavar="CODE|auto",
         help="Default Whisper language code to skip per-chunk detection, or auto (default: en).")
+    vad_env = os.getenv("WHISPER_VAD")
     parser.add_argument(
         "--whisper-vad", action=argparse.BooleanOptionalAction,
-        default=os.getenv("WHISPER_VAD") == "1",
+        default=defaults.whisper_vad if not vad_env else vad_env == "1",
         help="Run Silero VAD over each chunk to drop non-speech before transcription [WHISPER_VAD=1].",
     )
     add("--whisper-backend", "--whisper-device", env="WHISPER_BACKEND", dest="whisper_backend",

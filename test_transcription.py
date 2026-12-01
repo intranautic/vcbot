@@ -62,8 +62,9 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         loop = asyncio.get_running_loop()
 
         class Processor:
-            def __init__(self, language=None):
+            def __init__(self, language=None, vad=None):
                 self.language = language
+                self.vad = vad
                 self.calls = 0
 
             def push(self, _model, _audio):
@@ -137,6 +138,38 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("`es`", recording.diagnostics()[0])
         finally:
             await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_recording_reports_vad_state(self):
+        recording = t.Recording(self.channel, "base", vad=True)
+        try:
+            self.assertTrue(recording.vad)
+            self.assertIn("VAD on", recording.diagnostics()[0])
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_coalesced_chunk_is_transcribed_in_one_pass(self):
+        self.pool.run.side_effect = lambda _name, operation, audio: operation(None, audio)
+        rec = t.Recording(self.channel, "base")
+        samples = (3000 * np.sin(np.arange(48000 * 4) * 2 * np.pi * 440 / 48000)).astype("<i2")
+        pcm = bytearray(np.repeat(samples, 2).tobytes())
+        self.assertEqual(len(pcm), 2 * rec.chunk_bytes)
+        pushes = []
+
+        class Stream:
+            def push(self, _model, audio):
+                pushes.append(audio.size)
+                return ""
+
+            def finish(self):
+                return ""
+
+        try:
+            rec._transcribe_chunk(Stream(), t.SpeechChunk(1, pcm, False))
+            # One push for the whole coalesced chunk, and no audio left behind.
+            self.assertEqual(len(pushes), 1)
+            self.assertAlmostEqual(pushes[0] / 16000, 4.0, places=2)
+        finally:
+            await asyncio.wait_for(rec.finish(), 10)
 
 
 class WhisperOnlineTests(unittest.TestCase):
@@ -229,6 +262,7 @@ class WhisperOnlineTests(unittest.TestCase):
         transcriber = whisper_backend.StreamingTranscriber()
         asr = SimpleNamespace(
             sep="",
+            transcribe_kargs={},
             transcribe=lambda _audio, init_prompt="": [],
             ts_words=lambda _res: [(0.0, 1.0, " tail")],
             segments_end_ts=lambda _res: [1.0],
@@ -290,11 +324,38 @@ class WhisperLanguageTests(unittest.TestCase):
     def test_record_command_parses_a_language_override(self):
         import selfbot
 
-        self.assertEqual(selfbot._parse_record_options("--language Spanish base"), (("base", "es"), None))
-        self.assertEqual(selfbot._parse_record_options("--lang=auto turbo"), (("turbo", "auto"), None))
+        self.assertEqual(
+            selfbot._parse_record_options("--language Spanish base"), (("base", "es", False), None)
+        )
+        self.assertEqual(
+            selfbot._parse_record_options("--lang=auto turbo"), (("turbo", "auto", False), None)
+        )
         parsed, error = selfbot._parse_record_options("--language klingon")
         self.assertIsNone(parsed)
         self.assertIn("Unknown Whisper language", error)
+
+    def test_record_command_parses_vad_overrides(self):
+        import selfbot
+
+        self.assertEqual(
+            selfbot._parse_record_options("--vad base"), (("base", "en", True), None)
+        )
+        self.assertEqual(
+            selfbot._parse_record_options("base --no-vad"), (("base", "en", False), None)
+        )
+        with patch.object(config, "settings", replace(config.settings, whisper_vad=True)):
+            self.assertEqual(
+                selfbot._parse_record_options("base"), (("base", "en", True), None)
+            )
+            self.assertEqual(
+                selfbot._parse_record_options("--no-vad base"), (("base", "en", False), None)
+            )
+
+    def test_startup_reads_vad_from_the_environment(self):
+        self.assertFalse(config.Settings().whisper_vad)
+        with patch.dict(os.environ, {"WHISPER_VAD": "1"}):
+            _, settings = config.parse_startup(config.argument_parser(), ["--token", "x"])
+        self.assertTrue(settings.whisper_vad)
 
     def test_streaming_transcriber_applies_and_restores_the_model_language(self):
         class Recorder:
@@ -303,6 +364,7 @@ class WhisperLanguageTests(unittest.TestCase):
 
             def __init__(self):
                 self.seen = []
+                self.transcribe_kargs = {"vad_filter": True}
 
             def transcribe(self, audio, init_prompt=""):
                 self.seen.append(self.original_language)
@@ -324,6 +386,32 @@ class WhisperLanguageTests(unittest.TestCase):
         whisper_backend.StreamingTranscriber("auto").push(asr, audio)
         self.assertEqual(asr.seen, ["fr", None])
         self.assertEqual(asr.original_language, "en")
+
+    def test_streaming_transcriber_applies_and_restores_vad(self):
+        class Recorder:
+            sep = ""
+            original_language = "en"
+
+            def __init__(self):
+                self.seen = []
+                self.transcribe_kargs = {}
+
+            def transcribe(self, audio, init_prompt=""):
+                self.seen.append(self.transcribe_kargs.get("vad_filter"))
+                return []
+
+            def ts_words(self, _res):
+                return []
+
+            def segments_end_ts(self, _res):
+                return []
+
+        audio = np.zeros(16000, dtype=np.float32)
+        asr = Recorder()
+        whisper_backend.StreamingTranscriber(vad=True).push(asr, audio)
+        self.assertEqual(asr.seen, [True])
+        # The pooled model is shared, so the flag must not stay behind.
+        self.assertNotIn("vad_filter", asr.transcribe_kargs)
 
 
 class LoggingTests(unittest.TestCase):

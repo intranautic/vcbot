@@ -54,6 +54,7 @@ python selfbot.py --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-
 | `--recordings-dir` | `SELFBOT_RECORDINGS_DIR` | `recordings/` beside `selfbot.py` |
 | `--whisper-model` | `WHISPER_MODEL` | `turbo` |
 | `--whisper-language` (`--whisper-lang`) | `WHISPER_LANGUAGE` | `en`; `auto` detects the language on every chunk |
+| `--whisper-vad` / `--no-whisper-vad` | `WHISPER_VAD=1` | Off; runs Silero VAD on each chunk to drop non-speech |
 | `--whisper-backend` (`--whisper-device`) | `WHISPER_BACKEND` | `auto` (CUDA if visible, otherwise CPU); also accepts `cpu` and `cuda` |
 | `--whisper-streams` | `WHISPER_STREAMS` | 2 on CPU or 4 on CUDA |
 | `--whisper-workers` | `WHISPER_WORKERS` | Available logical CPUs, capped at 32 by default |
@@ -81,7 +82,7 @@ other users can invoke `@mention >tts ...`.
 | `>play <url or path>` | Play a public YouTube or SoundCloud link, or an audio file on the machine running the bot. Links use yt-dlp and FFmpeg. |
 | `>pause`, `>resume`, `>skip` | Control active playback. Recording continues independently. |
 | `>models` | List the model names accepted by `>record`, including models that download on first use. |
-| `>record [--language <code\|auto>] [model]` | Start recording and transcribing the active call. The language defaults to the configured `en` and skips per-chunk language detection. |
+| `>record [--language <code\|auto>] [--vad\|--no-vad] [model]` | Start recording and transcribing the active call. The language defaults to the configured `en` and skips per-chunk language detection. VAD defaults to the configured value. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
 | `>stop` | Finish writing the recording and transcript without leaving voice. |
 | `>leave` | Disconnect and finish any active recording. |
@@ -141,6 +142,15 @@ for one session. Use `auto` to keep detecting. Fixing the language removes
 the detection pass from each inference, and `>vc_active` and
 `>diagnostics` show the language in use. English-only models (`base.en` and
 similar) only accept `en` (or `auto`, which still transcribes as English).
+
+Voice activity detection is off by default. Set `--whisper-vad` (or
+`WHISPER_VAD=1`) to run faster-whisper's bundled Silero VAD over each chunk
+and drop non-speech before transcription, which avoids hallucinated lines on
+music, noise, or silence. Pass `>record --vad` or `>record --no-vad` to
+override it for one session. This is the vendored `--vad` option; the
+vendored `--vac` option is not ported because it expects 40 ms chunks and
+downloads a Torch model, while this bot already splits audio per speaker and
+flushes on pauses. VAD state appears in `>vc_active` and `>diagnostics`.
 
 The transcription worker pool is sized separately, using the logical CPUs
 available to the process (at least 1 and at most 32). On CUDA, model

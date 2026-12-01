@@ -429,11 +429,13 @@ class Recording:
 
     def _transcribe_chunk(self, stream, chunk):
         output = []
-        pcm = memoryview(chunk.pcm)
-        for start in range(0, len(pcm), self.chunk_bytes):
-            audio = prepare_speech(pcm[start:start + self.chunk_bytes])
-            if audio is not None:
-                output.append(self.streams.run(self.model_name, stream.push, audio))
+        # Whisper pads every input to its 30 s window, so feeding a coalesced
+        # 4 s chunk as one push costs about the same as 2 s. Splitting it into
+        # chunk-sized pieces doubles the encoder passes exactly when the queue
+        # is backed up, and drops any sub-chunk remainder at the boundary.
+        audio = prepare_speech(chunk.pcm)
+        if audio is not None:
+            output.append(self.streams.run(self.model_name, stream.push, audio))
         if chunk.endpoint:
             output.append(stream.finish())
         return "".join(output).strip()
