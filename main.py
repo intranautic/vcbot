@@ -24,7 +24,7 @@ from speech import (
     load_audio_stream, synthesize_speech,
 )
 from transcription import (
-    TranscribingVoiceClient, prepare_model, transcript_tail, worker_count,
+    TranscribingVoiceClient, prepare_model, transcript_tail,
 )
 from whisper_backend import WhisperBackendError, available_models
 
@@ -343,7 +343,7 @@ async def diagnostics(ctx: commands.Context):
         f"**Gateway:** {status} · {latency_text(ctx.bot.latency)}",
         f"**Voice clients:** {connected} connected / {len(clients)} registered",
         f"**Local tools:** FFmpeg {ffmpeg} · eSpeak {espeak} · Opus {opus}",
-        f"**Transcription workers:** up to {worker_count()}",
+        f"**Transcription workers:** up to {config.worker_count()}",
     ]
     if voice is None:
         lines.append("**This chat:** no voice client routed here")

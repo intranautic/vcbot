@@ -170,6 +170,19 @@ class Settings:
 settings = Settings()
 
 
+def worker_count():
+    """Default to the logical CPUs available to this process, capped at 32."""
+    if settings.whisper_workers is not None:
+        return settings.whisper_workers
+    if hasattr(os, "process_cpu_count"):
+        count = os.process_cpu_count()
+    elif hasattr(os, "sched_getaffinity"):
+        count = len(os.sched_getaffinity(0))
+    else:
+        count = os.cpu_count()
+    return min(32, count or 1)
+
+
 def _positive_int(value):
     number = int(value)
     if number < 1:

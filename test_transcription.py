@@ -414,6 +414,131 @@ class WhisperLanguageTests(unittest.TestCase):
         self.assertNotIn("vad_filter", asr.transcribe_kargs)
 
 
+class BackpressureTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        root = self.enterContext(TemporaryDirectory())
+        settings = replace(config.Settings(), recordings_dir=Path(root), whisper_workers=2)
+        self.enterContext(patch.object(config, "settings", settings))
+        self.pool = Mock(max_streams=2, device="cpu")
+        self.enterContext(patch.object(t, "get_stream_pool", return_value=self.pool))
+        self.channel = SimpleNamespace(id=17, guild=SimpleNamespace(get_member=lambda _: None))
+
+    async def test_flush_holds_audio_while_the_speaker_stream_is_busy(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        speaker = t.Speaker(1)
+        speaker.pcm = bytearray(recording.chunk_bytes)
+        try:
+            # One chunk per speaker is in flight, so the next one must wait here.
+            recording.inflight[1] = Mock()
+            t.TranscribingVoiceClient._flush(client, speaker, endpoint=False)
+            self.assertEqual(len(speaker.pcm), recording.chunk_bytes)
+            self.assertTrue(speaker.streaming)
+            self.assertEqual(recording.queued_bytes, 0)
+            self.assertEqual(list(recording.pending), [])
+
+            # As soon as the previous chunk finishes the held audio is queued.
+            del recording.inflight[1]
+            t.TranscribingVoiceClient._flush(client, speaker, endpoint=False)
+            self.assertEqual(speaker.pcm, bytearray())
+            self.assertEqual(recording.queued_bytes, recording.chunk_bytes)
+            self.assertEqual(len(recording.pending), 1)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_other_speakers_are_not_blocked_by_a_busy_one(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        busy, free = t.Speaker(1), t.Speaker(2)
+        busy.pcm = bytearray(recording.chunk_bytes)
+        free.pcm = bytearray(recording.chunk_bytes)
+        try:
+            recording.inflight[1] = Mock()
+            t.TranscribingVoiceClient._flush(client, busy, endpoint=False)
+            t.TranscribingVoiceClient._flush(client, free, endpoint=False)
+            self.assertEqual(len(busy.pcm), recording.chunk_bytes)
+            # Only the idle speaker's audio was handed to the queue.
+            self.assertEqual(free.pcm, bytearray())
+            self.assertEqual([entry.user_id for entry in recording.pending], [2])
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_forced_flush_ignores_backpressure(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        speaker = t.Speaker(1)
+        speaker.pcm = bytearray(recording.chunk_bytes)
+        try:
+            recording.inflight[1] = Mock()
+            t.TranscribingVoiceClient._flush(client, speaker, force=True)
+            self.assertEqual(speaker.pcm, bytearray())
+            self.assertEqual(recording.queued_bytes, recording.chunk_bytes)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_hold_stops_at_the_cap(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        speaker = t.Speaker(1)
+        speaker.pcm = bytearray(t.MAX_HOLD_BYTES)
+        try:
+            recording.inflight[1] = Mock()
+            t.TranscribingVoiceClient._flush(client, speaker, endpoint=False)
+            self.assertEqual(speaker.pcm, bytearray())
+            self.assertEqual(recording.queued_bytes, t.MAX_HOLD_BYTES)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_backlog_coalesces_up_to_the_whisper_window(self):
+        recording = t.Recording(self.channel, "base")
+        try:
+            # Fill the queue past the point where coalescing starts.
+            for _ in range(recording.COALESCE_AFTER - 1):
+                recording.save_chunk(1, bytes(3840), endpoint=False)
+            for _ in range(3):
+                recording.save_chunk(1, bytes(recording.chunk_bytes), endpoint=False)
+            latest = recording.pending[-1]
+            self.assertEqual(len(latest.pcm), 3 * recording.chunk_bytes)
+            # The merge window is the Whisper pass, not two chunks.
+            self.assertGreater(len(latest.pcm), 2 * recording.chunk_bytes)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+
+class WhisperBackendTests(unittest.TestCase):
+    def test_cpu_threads_split_the_budget_across_streams(self):
+        settings = replace(config.Settings(), whisper_workers=32, whisper_streams=8)
+        with patch.object(config, "settings", settings):
+            self.assertEqual(whisper_backend._cpu_threads(), 4)
+
+    def test_cpu_threads_never_drop_below_one(self):
+        settings = replace(config.Settings(), whisper_workers=4, whisper_streams=8)
+        with patch.object(config, "settings", settings):
+            self.assertEqual(whisper_backend._cpu_threads(), 1)
+
+    def test_cpu_model_loads_quantized_with_bounded_threads(self):
+        asr = whisper_backend.LocalWhisperASR.__new__(whisper_backend.LocalWhisperASR)
+        asr.device = "cpu"
+        with patch.object(whisper_backend, "WhisperModel") as model:
+            asr.load_model("base")
+        self.assertEqual(model.call_args.kwargs["compute_type"], "int8")
+        self.assertEqual(model.call_args.kwargs["cpu_threads"], whisper_backend._cpu_threads())
+
+    def test_streaming_pass_decodes_greedily(self):
+        asr = whisper_backend.LocalWhisperASR.__new__(whisper_backend.LocalWhisperASR)
+        asr.model = Mock()
+        asr.model.transcribe.return_value = ([], None)
+        asr.original_language = "en"
+        asr.transcribe_kargs = {}
+        whisper_backend.LocalWhisperASR.transcribe(
+            asr, np.zeros(16000, dtype=np.float32), init_prompt="hi"
+        )
+        kwargs = asr.model.transcribe.call_args.kwargs
+        self.assertEqual(kwargs["beam_size"], 1)
+        self.assertTrue(kwargs["word_timestamps"])
+        self.assertEqual(kwargs["language"], "en")
+
+
 class LoggingTests(unittest.TestCase):
     def test_chunk_duration_info_log_is_filtered(self):
         import selfbot

@@ -145,6 +145,18 @@ def _wheel_library_path(package, library):
     return next((entry.locate() for entry in installed_files if entry.name == library), None)
 
 
+def _cpu_threads():
+    """Split the CPU budget across the Whisper instances that can run at once.
+
+    CTranslate2 interprets ``cpu_threads=0`` as a machine-wide default, so every
+    loaded instance would claim the whole machine and they would oversubscribe
+    each other once more than one runs at a time.
+    """
+    total = config.worker_count()
+    streams = min(config.settings.whisper_streams or 2, total)
+    return max(1, total // max(1, streams))
+
+
 class LocalWhisperASR(FasterWhisperASR):
     def __init__(self, name, device, language=None):
         self.device = device
@@ -154,10 +166,26 @@ class LocalWhisperASR(FasterWhisperASR):
     def load_model(self, modelsize=None, cache_dir=None, model_dir=None):
         if self.device == "cpu":
             return WhisperModel(
-                model_dir or modelsize, device="cpu", compute_type="float32",
-                download_root=cache_dir,
+                model_dir or modelsize, device="cpu", compute_type="int8",
+                cpu_threads=_cpu_threads(), download_root=cache_dir,
             )
         return super().load_model(modelsize, cache_dir, model_dir)
+
+    def transcribe(self, audio, init_prompt="", language=None):
+        # Each pass re-transcribes the whole retained buffer and later passes
+        # overwrite it, so greedy decoding is enough here and several times
+        # cheaper than the upstream beam of 5.
+        lang = self.original_language if language is None else (None if language == "auto" else language)
+        segments, _ = self.model.transcribe(
+            audio,
+            language=lang,
+            initial_prompt=init_prompt,
+            beam_size=1,
+            word_timestamps=True,
+            condition_on_previous_text=True,
+            **self.transcribe_kargs,
+        )
+        return list(segments)
 
 
 def whisper_load(name, device, language=None):

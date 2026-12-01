@@ -38,27 +38,18 @@ SILENCE_RMS = 0.002 * RECORDING_GAIN
 SILENCE_PEAK = 0.01 * RECORDING_GAIN
 ANALYSIS_FRAME_SAMPLES = 320  # 20 ms at Whisper's 16 kHz input rate.
 MIN_AUDIBLE_FRAMES = 3
+# Hold at most this much audio per speaker while its previous chunk is still
+# queued or being transcribed, so backpressure cannot grow without bound.
+MAX_HOLD_BYTES = 30 * PCM_BYTES_PER_SECOND
 
 
 def stream_limit(cuda):
     return config.settings.whisper_streams or (4 if cuda else 2)
 
 
-def worker_count():
-    """Default to the logical CPUs available to this process, capped at 32."""
-    if config.settings.whisper_workers is not None:
-        return config.settings.whisper_workers
-    if hasattr(os, "process_cpu_count"):
-        count = os.process_cpu_count()
-    elif hasattr(os, "sched_getaffinity"):
-        count = len(os.sched_getaffinity(0))
-    else:
-        count = os.cpu_count()
-    return min(32, count or 1)
-
-
 _executor = None
 _stream_pool = None
+_io_executor = None
 _resources_lock = threading.Lock()
 
 
@@ -77,9 +68,24 @@ def get_executor():
     with _resources_lock:
         if _executor is None:
             _executor = ThreadPoolExecutor(
-                max_workers=worker_count(), thread_name_prefix="whisper"
+                max_workers=config.worker_count(), thread_name_prefix="whisper"
             )
         return _executor
+
+
+def get_io_executor():
+    """One ordered writer for WAV and transcript files.
+
+    A single worker keeps writes in submission order per track while moving the
+    blocking file I/O off the event loop that also decodes voice packets.
+    """
+    global _io_executor
+    with _resources_lock:
+        if _io_executor is None:
+            _io_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="recording-io"
+            )
+        return _io_executor
 
 
 class StreamPool:
@@ -238,6 +244,9 @@ class Recording:
     COALESCE_AFTER = 16
     MAX_PENDING = 32
     MAX_QUEUED_BYTES = 60 * PCM_BYTES_PER_SECOND  # Across all speakers in this call.
+    # Whisper pads every input to its 30 s window, so one large push costs about
+    # the same as several small ones. While backlogged, coalesce up to that window.
+    MAX_CHUNK_BYTES = 30 * PCM_BYTES_PER_SECOND
 
     def __init__(self, channel, model_name, language=None, vad=None):
         self.streams = get_stream_pool()
@@ -246,7 +255,8 @@ class Recording:
             config.settings.whisper_language if language is None else language
         )
         self.vad = config.settings.whisper_vad if vad is None else vad
-        self.parallelism = min(self.streams.max_streams, worker_count())
+        self.parallelism = min(self.streams.max_streams, config.worker_count())
+        self.channel_id = channel.id
         recordings_dir = config.settings.recordings_dir
         self.chunk_bytes = config.settings.whisper_chunk_seconds * PCM_BYTES_PER_SECOND
         self.pause_seconds = config.settings.whisper_pause_seconds
@@ -255,8 +265,10 @@ class Recording:
         self.directory = Path(tempfile.mkdtemp(dir=recordings_dir, prefix=f"{stamp}-{channel.id}-"))
         self.transcript_path = self.directory / "transcript.txt"
         self.transcript = self.transcript_path.open("x", encoding="utf-8")
-        self.tracks = {}
+        self.io = get_io_executor()
+        self.tracks = {}  # Owned by the writer thread only.
         self.pending = deque()
+        self.inflight = {}  # user_id -> transcription future; one per stream keeps lines ordered
         self.queued_bytes = 0
         self.work_ready = asyncio.Event()
         self.closing = False
@@ -294,12 +306,8 @@ class Recording:
     def save_chunk(self, user_id, pcm, *, endpoint=True):
         """Archive the PCM and transfer ownership of its buffer to the queue."""
         if pcm:
-            try:
-                self._write_audio(user_id, pcm)
-            except (OSError, ValueError, wave.Error) as error:
-                if self.audio_error is None:
-                    log.exception("Could not save audio for user %s", user_id)
-                    self.audio_error = error
+            # Snapshot before the queue can extend or hand off this buffer.
+            self.io.submit(self._write_audio, user_id, bytes(pcm))
         elif endpoint:
             self._queue_endpoint(user_id)
             return
@@ -311,7 +319,7 @@ class Recording:
             if len(self.pending) >= self.COALESCE_AFTER:
                 latest = self._last_pending(user_id)
                 if (latest is not None and not latest.endpoint
-                        and len(latest.pcm) + len(pcm) <= 2 * self.chunk_bytes):
+                        and len(latest.pcm) + len(pcm) <= self.MAX_CHUNK_BYTES):
                     latest.pcm.extend(pcm)
                     latest.endpoint = endpoint
                     self.queued_bytes = new_total
@@ -341,53 +349,80 @@ class Recording:
             self.pending.append(SpeechChunk(user_id, bytearray(), True))
             self.work_ready.set()
 
+    def stream_busy(self, user_id):
+        """True while this speaker already has audio queued or being transcribed."""
+        return user_id in self.inflight or any(
+            entry.user_id == user_id for entry in self.pending
+        )
+
     def _write_audio(self, user_id, pcm):
-        track = self.tracks.get(user_id)
-        if track is None:
-            track = wave.open(str(self.directory / f"{user_id}.wav"), "wb")
-            track.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-            self.tracks[user_id] = track
-        track.writeframes(pcm)
+        try:
+            track = self.tracks.get(user_id)
+            if track is None:
+                track = wave.open(str(self.directory / f"{user_id}.wav"), "wb")
+                track.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                self.tracks[user_id] = track
+            track.writeframes(pcm)
+        except (OSError, ValueError, wave.Error) as error:
+            if self.audio_error is None:
+                log.exception("Could not save audio for user %s", user_id)
+                self.audio_error = error
+
+    def _write_line(self, line):
+        try:
+            self.transcript.write(line + "\n")
+            self.transcript.flush()
+        except (OSError, UnicodeError) as error:
+            if self.transcript_error is None:
+                self.transcript_error = error
+                log.exception("Could not save transcript for channel %s", self.channel_id)
+        else:
+            self.transcript_lines += 1
+        if self.echo_transcript:
+            try:
+                print(line, flush=True)
+            except (OSError, UnicodeError, ValueError):
+                self.echo_transcript = False
+                log.warning("Terminal output unavailable; disabling transcript echo")
+
+    def _close_files(self):
+        for track in self.tracks.values():
+            try:
+                track.close()
+            except (OSError, ValueError, wave.Error) as error:
+                if self.audio_error is None:
+                    self.audio_error = error
+        try:
+            self.transcript.close()
+        except (OSError, ValueError) as error:
+            if self.transcript_error is None:
+                self.transcript_error = error
 
     async def _write_transcripts(self, channel):
         loop = asyncio.get_running_loop()
         executor = get_executor()
-        inflight = {}  # user_id -> transcription future; one per stream keeps lines ordered
-        with self.transcript as output:
-            while True:
-                self.work_ready.clear()
-                for user_id, future in list(inflight.items()):
-                    if not future.done():
-                        continue
-                    del inflight[user_id]
-                    try:
-                        text = future.result()
-                    except Exception:
-                        self.transcription_errors += 1
-                        log.exception("Transcription failed for user %s", user_id)
-                        continue
-                    if text:
-                        line = f"{self._speaker_name(channel, user_id)} ({user_id}): {text}"
-                        try:
-                            output.write(line + "\n")
-                            output.flush()
-                        except (OSError, UnicodeError) as error:
-                            if self.transcript_error is None:
-                                self.transcript_error = error
-                                log.exception("Could not save transcript for channel %s", channel.id)
-                        else:
-                            self.transcript_lines += 1
-                        if self.echo_transcript:
-                            try:
-                                print(line, flush=True)
-                            except (OSError, UnicodeError, ValueError):
-                                self.echo_transcript = False
-                                log.warning("Terminal output unavailable; disabling transcript echo")
-
-                self._dispatch(loop, executor, inflight)
-                if self.closing and not self.pending and not inflight:
-                    return
-                await self.work_ready.wait()
+        inflight = self.inflight
+        while True:
+            self.work_ready.clear()
+            for user_id, future in list(inflight.items()):
+                if not future.done():
+                    continue
+                del inflight[user_id]
+                try:
+                    text = future.result()
+                except Exception:
+                    self.transcription_errors += 1
+                    log.exception("Transcription failed for user %s", user_id)
+                    continue
+                if text:
+                    self.io.submit(
+                        self._write_line,
+                        f"{self._speaker_name(channel, user_id)} ({user_id}): {text}",
+                    )
+            self._dispatch(loop, executor, inflight)
+            if self.closing and not self.pending and not inflight:
+                return
+            await self.work_ready.wait()
 
     @staticmethod
     def _speaker_name(channel, user_id):
@@ -443,18 +478,15 @@ class Recording:
     async def finish(self):
         if not self.closing:
             self.closing = True
-            for track in self.tracks.values():
-                try:
-                    track.close()
-                except (OSError, ValueError, wave.Error) as error:
-                    if self.audio_error is None:
-                        self.audio_error = error
             # Finalize after queued audio, including speakers not dispatched yet.
             open_users = self.speaker_streams.keys() | {entry.user_id for entry in self.pending}
             for user_id in open_users:
                 self._queue_endpoint(user_id)
             self.work_ready.set()
         await asyncio.shield(self.worker)
+        # The single writer thread makes this the barrier for every queued
+        # WAV frame and transcript line, then closes the files.
+        await asyncio.get_running_loop().run_in_executor(self.io, self._close_files)
         if self.audio_error:
             raise self.audio_error
         if self.transcript_error:
@@ -483,13 +515,13 @@ class TranscribingVoiceClient(discord.VoiceClient):
             previous = self.speakers.get(ssrc)
             if previous is None or previous.user_id != user_id:
                 if previous:
-                    self._flush(previous)
+                    self._flush(previous, force=True)
                 self.speakers[ssrc] = Speaker(user_id)
         elif op == ws.CLIENT_DISCONNECT:
             user_id = int(data["user_id"])
             for ssrc, speaker in list(self.speakers.items()):
                 if speaker.user_id == user_id:
-                    self._flush(self.speakers.pop(ssrc))
+                    self._flush(self.speakers.pop(ssrc), force=True)
 
     def start_recording(self, model_name, language=None, vad=None):
         if self.recording:
@@ -588,24 +620,38 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 else:
                     self._keepalive_counter += 1
             for speaker in self.speakers.values():
+                if not (speaker.pcm or speaker.streaming):
+                    continue
                 idle = now - speaker.last_audio
-                if (speaker.pcm or speaker.streaming) and idle >= recording.pause_seconds:
+                if idle >= recording.pause_seconds:
                     self._flush(speaker)
+                elif len(speaker.pcm) >= recording.chunk_bytes:
+                    # Retry a chunk that backpressure held back once the
+                    # speaker's previous chunk has been transcribed.
+                    self._flush(speaker, endpoint=False)
         finally:
             # A failure in one flush must not stop checking for later pauses.
             self.timer = self.loop.call_later(PAUSE_CHECK_SECONDS, self._recording_tick)
 
-    def _flush(self, speaker, *, endpoint=True):
+    def _flush(self, speaker, *, endpoint=True, force=False):
         if not speaker.pcm and not speaker.streaming:
             return
+        recording = self.recording
+        if not force and recording is not None and recording.stream_busy(speaker.user_id):
+            # Self-clocking: while this speaker's previous audio is still queued
+            # or being transcribed, keep accumulating here instead of growing the
+            # queue. The open stream makes the tick retry until it frees up.
+            speaker.streaming = True
+            if len(speaker.pcm) < MAX_HOLD_BYTES:
+                return
         pcm = speaker.pcm
         speaker.pcm = bytearray()
         speaker.streaming = not endpoint
-        self.recording.save_chunk(speaker.user_id, pcm, endpoint=endpoint)
+        recording.save_chunk(speaker.user_id, pcm, endpoint=endpoint)
 
     def _clear_speakers(self):
         for speaker in self.speakers.values():
-            self._flush(speaker)
+            self._flush(speaker, force=True)
         self.speakers.clear()
 
     def stop_recording(self):
@@ -615,7 +661,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
             self.timer.cancel()
             try:
                 for speaker in self.speakers.values():
-                    self._flush(speaker)
+                    self._flush(speaker, force=True)
                     speaker.sequence = None
                     speaker.decoder = None
             finally:
