@@ -1,19 +1,35 @@
 """Local WhisperStreaming inference and CUDA memory accounting."""
 
 import ctypes
-from importlib.metadata import PackageNotFoundError, files
 import logging
 import sys
+from importlib.metadata import PackageNotFoundError, files
 from types import SimpleNamespace
 
 import ctranslate2
 from faster_whisper import WhisperModel, available_models
 
-import config
-from vendor.whisper_streaming.whisper_online import FasterWhisperASR, OnlineASRProcessor
-
+from . import config
+from .vendor.whisper_streaming.whisper_online import FasterWhisperASR, OnlineASRProcessor
 
 log = logging.getLogger(__name__)
+
+__all__ = [
+    "StreamingTranscriber",
+    "WhisperBackendError",
+    "WhisperMemoryError",
+    "available_models",  # re-exported from faster_whisper for the CLI and commands
+    "cuda_memory_budget",
+    "model_vram_bytes",
+    "whisper_load",
+]
+
+
+class _SkipWhisperChunkLog(logging.Filter):
+    """Drop faster-whisper's per-chunk duration line, which repeats on every inference."""
+
+    def filter(self, record):
+        return not record.getMessage().startswith("Processing audio with duration")
 
 GIB = 1024**3
 # Retain the conservative per-instance admission estimates, in GiB.

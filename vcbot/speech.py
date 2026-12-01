@@ -1,18 +1,17 @@
 import audioop
 import io
-from pathlib import Path
 import re
 import shlex
 import shutil
 import subprocess
-from urllib.parse import urlparse
 import wave
+from pathlib import Path
+from urllib.parse import urlparse
 
 import discord
 import yt_dlp
 
-from config import DEFAULT_VOICE, VOICE_PATTERN
-
+from .config import DEFAULT_VOICE, VOICE_PATTERN
 
 SUPPORTED_STREAM_DOMAINS = (
     "youtube.com",

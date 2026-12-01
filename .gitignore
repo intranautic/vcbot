@@ -2,3 +2,11 @@
 __pycache__/
 *.py[cod]
 *$py.class
+
+# Packaging and tooling artefacts
+/dist/
+/build/
+*.egg-info/
+.build-venv/
+.ruff_cache/
+.venv/

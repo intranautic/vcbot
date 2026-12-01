@@ -1,5 +1,11 @@
+"""Command handlers, voice playback and the Discord client itself.
+
+This module is imported by :mod:`vcbot.cli` after command-line parsing has
+already succeeded, so the imports below may pull in the voice and ML stack
+without slowing down ``--help`` or an argument error.
+"""
+
 import asyncio
-from functools import partial
 import io
 import logging
 import math
@@ -7,26 +13,28 @@ import re
 import shutil
 import subprocess
 import sys
+from functools import partial
 from weakref import WeakValueDictionary
 
-import config
-
-if __name__ == "__main__":
-    # Handle help and argument errors before importing the voice/ML dependencies.
-    parser = config.argument_parser()
-    token, config.settings = config.parse_startup(parser)
-
 import discord
-from discord.ext import commands
 import yt_dlp
-from speech import (
-    VOICE_PATTERN, available_voices, is_url_target, load_audio_file,
-    load_audio_stream, synthesize_speech,
+from discord.ext import commands
+
+from . import config
+from .speech import (
+    VOICE_PATTERN,
+    available_voices,
+    is_url_target,
+    load_audio_file,
+    load_audio_stream,
+    synthesize_speech,
 )
-from transcription import (
-    TranscribingVoiceClient, prepare_model, transcript_tail,
+from .transcription import (
+    TranscribingVoiceClient,
+    prepare_model,
+    transcript_tail,
 )
-from whisper_backend import WhisperBackendError, available_models
+from .whisper_backend import WhisperBackendError, _SkipWhisperChunkLog, available_models
 
 logger = logging.getLogger(__name__)
 
@@ -294,9 +302,15 @@ async def vc_active(ctx: commands.Context):
         lines = [join_hint(ctx)]
         state = getattr(ctx.author, "voice", None)
         if state and state.channel is not None:
-            lines.append(f"Discord shows you in {voice_destination(ctx, state.channel)}, but the selfbot has no audio connection here.")
+            lines.append(
+                f"Discord shows you in {voice_destination(ctx, state.channel)}, "
+                "but the selfbot has no audio connection here."
+            )
         elif any(client.is_connected() for client in ctx.bot.voice_clients):
-            lines.append("Voice is connected elsewhere. Run this command in the destination server or the conversation that joined it.")
+            lines.append(
+                "Voice is connected elsewhere. Run this command in the destination server "
+                "or the conversation that joined it."
+            )
     else:
         channel = voice.channel
         destination = voice_destination(ctx, channel) if channel is not None else "channel unavailable"
@@ -521,13 +535,18 @@ async def play(ctx: commands.Context, *, query: str = ""):
             ctx,
             partial(loader, target),
             signal_type="music" if is_link else "voice",
-            busy_message=f"Audio is already playing or being prepared here. Use `{COMMAND_PREFIX}skip` to stop active playback.",
+            busy_message=(
+                "Audio is already playing or being prepared here. "
+                f"Use `{COMMAND_PREFIX}skip` to stop active playback."
+            ),
         )
     except (FileNotFoundError, ValueError) as error:
         await ctx.send(str(error))
         return
     except yt_dlp.utils.DownloadError:
-        await ctx.send("Couldn't resolve audio from that link. Make sure it's a valid public YouTube or SoundCloud URL.")
+        await ctx.send(
+            "Couldn't resolve audio from that link. Make sure it's a valid public YouTube or SoundCloud URL."
+        )
         return
     except (subprocess.CalledProcessError, discord.ClientException):
         await ctx.send("FFmpeg couldn't decode that audio source.")
@@ -786,20 +805,11 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
         logger.error("Command %s failed", ctx.command, exc_info=error)
 
 
-class _SkipWhisperChunkLog(logging.Filter):
-    """Drop faster-whisper's per-chunk duration line, which repeats on every inference."""
-
-    def filter(self, record):
-        return not record.getMessage().startswith("Processing audio with duration")
-
-
-if __name__ == "__main__":
-    models = available_models()
-    if config.settings.whisper_model not in models:
-        parser.error(f"--whisper-model must be one of: {', '.join(models)}")
+def run(token):
+    """Configure logging and hand control to the Discord client."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("faster_whisper").addFilter(_SkipWhisperChunkLog())
     if config.settings.debug:
         logger.setLevel(logging.DEBUG)
-        logging.getLogger("transcription").setLevel(logging.DEBUG)
+        logging.getLogger(f"{__package__}.transcription").setLevel(logging.DEBUG)
     bot.run(token, log_handler=None)

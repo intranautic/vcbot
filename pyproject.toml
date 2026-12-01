@@ -1,0 +1,96 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vcbot"
+dynamic = ["version"]
+description = "Discord voice selfbot with local Whisper streaming transcription and TTS playback."
+readme = "README.md"
+requires-python = ">=3.11"
+keywords = ["discord", "selfbot", "whisper", "transcription", "tts", "voice"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+]
+
+# Anything imported at module scope in vcbot/ has to be declared here, even when
+# another dependency already pulls it in: `discord.py-self[voice]` supplies davey,
+# PyNaCl and audioop-lts, but speech.py and transcription.py import them directly.
+dependencies = [
+    "discord.py-self[voice]==2.1.0",
+    "davey==0.1.0",
+    "PyNaCl>=1.5,<1.6",
+    # audioop left the standard library in 3.13 and speech.py still uses it.
+    "audioop-lts>=0.2.2; python_version >= '3.13'",
+    "faster-whisper==1.2.1",
+    "ctranslate2>=4.5,<5",
+    "numpy>=1.26",
+    "scipy",
+    "librosa",
+    "soundfile",
+    "yt-dlp",
+]
+
+[project.optional-dependencies]
+# CUDA wheels for the faster-whisper GPU path; whisper_backend.py falls back to
+# CPU when these are absent.
+cuda = [
+    "cuda-bindings>=12.8,<14",
+    "nvidia-cublas-cu12",
+    "nvidia-cudnn-cu12",
+]
+dev = [
+    "build>=1.2",
+    "ruff>=0.6",
+    # setup.py is a shim that defers to setuptools; nothing else needs it.
+    "setuptools>=68",
+]
+
+[project.scripts]
+vcbot = "vcbot.cli:main"
+
+[tool.hatch.version]
+path = "vcbot/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["vcbot"]
+# Tests stay in the sdist and the working tree; they are not part of the
+# installed console tool.
+exclude = ["vcbot/test_transcription.py"]
+
+[tool.hatch.build.targets.wheel.sources]
+"vcbot" = "vcbot"
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/vcbot",
+    "/README.md",
+    "/DOCUMENTATION.md",
+    "/requirements.txt",
+    "/Makefile",
+    # Keep the setuptools shim in the sdist so `pip install vcbot-*.tar.gz`
+    # works on tooling that still looks for setup.py before pyproject.toml.
+    "/setup.py",
+]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+# The vendored WhisperStreaming code is upstream; do not police its style.
+extend-exclude = ["vcbot/vendor"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["B008"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true

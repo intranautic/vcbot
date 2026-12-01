@@ -12,9 +12,11 @@ the Opus shared library for voice. On Debian or Ubuntu:
 ```sh
 sudo apt install ffmpeg espeak-ng libopus0 python3-venv
 python3 -m venv .venv
-. .venv/bin/activate
-python -m pip install -r requirements.txt
+make install                 # or: .venv/bin/pip install -e ".[dev]"
 ```
+
+`make install` creates the virtualenv if needed and installs the project in
+editable mode, which also puts the `vcbot` command on the environment's `PATH`.
 
 CPU transcription needs no CUDA libraries. For NVIDIA GPU transcription,
 install CUDA 12 cuBLAS and cuDNN 9. On Linux or WSL, the bot loads them
@@ -22,25 +24,26 @@ from the system or from NVIDIA's wheels installed in the same Python
 environment:
 
 ```sh
-python -m pip install nvidia-cublas-cu12 nvidia-cudnn-cu12
+make install-cuda            # or: .venv/bin/pip install -e ".[cuda]"
 ```
 
 On Windows, make the CUDA and cuDNN DLLs available on `PATH`.
 
-Set `DISCORD_USER_TOKEN` in the environment and run `python selfbot.py`.
+Set `DISCORD_USER_TOKEN` in the environment and run `vcbot`. From a checkout that
+is not installed, `python -m vcbot` is equivalent.
 Keep the token out of source files and shell history. This program signs in
 as a user account; Discord prohibits selfbots on its platform.
 
 ## Startup options
 
-Run `python selfbot.py --help` to see every option. Flags override environment
+Run `vcbot --help` to see every option. Flags override environment
 variables, which override built-in defaults. Leave the token in
 `DISCORD_USER_TOKEN` when possible; a token passed as `--discord-user-token`
 (`--token`) can appear in shell history and in the process list.
 
 ```sh
-python selfbot.py --whisper-backend cpu --whisper-model base --whisper-streams 1
-python selfbot.py --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
+vcbot --whisper-backend cpu --whisper-model base --whisper-streams 1
+vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 ```
 
 | Flag | Environment variable | Default |
@@ -51,7 +54,7 @@ python selfbot.py --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-
 | `--voice-timeout` | `SELFBOT_VOICE_TIMEOUT` | 20 seconds |
 | `--tts-voice` | `SELFBOT_TTS_VOICE` | `en-us+whisper` |
 | `--tts-speed`, `--tts-pitch`, `--tts-amplitude` | `SELFBOT_TTS_SPEED`, `SELFBOT_TTS_PITCH`, `SELFBOT_TTS_AMPLITUDE` | eSpeak defaults; each `>tts` call can override them |
-| `--recordings-dir` | `SELFBOT_RECORDINGS_DIR` | `recordings/` beside `selfbot.py` |
+| `--recordings-dir` | `SELFBOT_RECORDINGS_DIR` | `./recordings` |
 | `--whisper-model` | `WHISPER_MODEL` | `turbo` |
 | `--whisper-language` (`--whisper-lang`) | `WHISPER_LANGUAGE` | `en`; `auto` detects the language on every chunk |
 | `--whisper-vad` / `--no-whisper-vad` | `WHISPER_VAD=1` | Off; runs Silero VAD on each chunk to drop non-speech |
@@ -114,7 +117,7 @@ Recording also leaves 6 dB of headroom inside the Opus decoder before saving
   decode. The decoded count excludes Discord's silence packets; a low count
   while nobody is speaking is normal. Opus may report "not loaded yet" before
   the first use.
-- Start with `python selfbot.py --debug` for command, voice, playback,
+- Start with `vcbot --debug` for command, voice, playback,
   and recording logs in the terminal.
 
 ## Recording
@@ -174,10 +177,33 @@ work when the queue is full. `>diagnostics` shows the skipped audio duration.
 `>stop` waits for queued transcription to finish. Record only with
 participants' knowledge and permission.
 
+## Packaging
+
+The project is a PEP 517 package built with hatchling, so `pip install .` and
+`uv build` both work. `vcbot` is a console script (`vcbot = "vcbot.cli:main"`)
+and `python -m vcbot` runs the same entry point; the version lives in
+`vcbot/__init__.py`.
+
+```sh
+make build      # dist/vcbot-<version>.tar.gz and dist/vcbot-<version>-py3-none-any.whl
+make check      # build, install the wheel in a scratch venv, run --version and --help
+```
+
+`make test` runs the unit tests with `unittest`; `make lint` runs ruff over the
+package, with the vendored WhisperStreaming code excluded.
+
+`setup.py` is a shim for tooling that still expects one: it reads every field
+back out of `pyproject.toml` at build time, so it cannot drift. `pyproject.toml`
+remains authoritative and hatchling remains the build backend.
+
 ## Code layout
 
+Everything below lives in the `vcbot/` package.
+
+- `cli.py` parses the command line and then imports the application, so
+  `--help` and argument errors never load Discord or Whisper.
 - `config.py` defines startup options, environment fallbacks, and defaults.
-- `selfbot.py` registers commands, handles voice connections and playback
+- `main.py` registers commands, handles voice connections and playback
   reservations, and sets the reply deletion timer.
 - `speech.py` prepares audio from eSpeak, local files, or yt-dlp links.
 - `transcription.py` receives Discord voice packets, segments audio, and

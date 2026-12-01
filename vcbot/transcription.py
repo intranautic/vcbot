@@ -1,28 +1,33 @@
 """Receive Discord voice with discord.py-self 2.1 and transcribe locally."""
 
 import asyncio
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
 import logging
 import os
-from pathlib import Path
 import struct
 import tempfile
 import threading
 import wave
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
 
 import davey
 import discord
+import numpy as np
 from discord.voice_state import VoiceConnectionState
 from nacl.exceptions import CryptoError
 from nacl.secret import Aead
-import numpy as np
 from scipy.signal import resample_poly
-import config
-from whisper_backend import (
-    StreamingTranscriber, available_models, cuda_memory_budget, model_vram_bytes, whisper_load,
+
+from . import config
+from .whisper_backend import (
+    StreamingTranscriber,
+    available_models,
+    cuda_memory_budget,
+    model_vram_bytes,
+    whisper_load,
 )
 
 log = logging.getLogger(__name__)
@@ -261,7 +266,7 @@ class Recording:
         self.chunk_bytes = config.settings.whisper_chunk_seconds * PCM_BYTES_PER_SECOND
         self.pause_seconds = config.settings.whisper_pause_seconds
         recordings_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         self.directory = Path(tempfile.mkdtemp(dir=recordings_dir, prefix=f"{stamp}-{channel.id}-"))
         self.transcript_path = self.directory / "transcript.txt"
         self.transcript = self.transcript_path.open("x", encoding="utf-8")

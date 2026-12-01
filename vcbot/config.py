@@ -1,12 +1,13 @@
 """Startup settings for the selfbot."""
 
 import argparse
-from dataclasses import dataclass
 import math
 import os
-from pathlib import Path
 import re
+from dataclasses import dataclass
+from pathlib import Path
 
+from . import __version__
 
 DEFAULT_VOICE = "en-us+whisper"
 VOICE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\+[A-Za-z0-9_-]+)?")
@@ -141,7 +142,8 @@ def normalize_whisper_language(value):
         if candidate in WHISPER_LANGUAGE_ALIASES:
             return WHISPER_LANGUAGE_ALIASES[candidate]
     raise ValueError(
-        f"Unknown Whisper language `{value}`. Use `auto` or a Whisper language code like `en`, `es`, `fr`, `de`, `ja`, or `zh`."
+        f"Unknown Whisper language `{value}`. Use `auto` or a Whisper language code like `en`, `es`, `fr`, "
+        "`de`, `ja`, or `zh`."
     )
 
 
@@ -154,8 +156,8 @@ class Settings:
     tts_pitch: int | None = None
     tts_amplitude: int | None = None
     voice_timeout: float = 20
-    recordings_dir: Path = Path(__file__).resolve().parent / "recordings"
-    whisper_model: str = "turbo"
+    recordings_dir: Path | None = None
+    whisper_model: str = "large-v3-turbo"
     whisper_language: str = "en"
     whisper_vad: bool = False
     whisper_backend: str = "auto"
@@ -234,10 +236,12 @@ def _whisper_language(value):
 
 def argument_parser():
     parser = argparse.ArgumentParser(
+        prog="vcbot",
         description="Discord voice playback and local WhisperStreaming transcription.",
         epilog="Command-line options override environment variables, which override built-in defaults.",
         allow_abbrev=False,
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     defaults = Settings()
 
     def add(*flags, env, dest, help, **kwargs):
@@ -262,7 +266,7 @@ def argument_parser():
     add("--voice-timeout", env="SELFBOT_VOICE_TIMEOUT", dest="voice_timeout",
         type=_positive_seconds, metavar="SECONDS", help="Voice connection timeout (default: 20).")
     add("--recordings-dir", env="SELFBOT_RECORDINGS_DIR", dest="recordings_dir", type=Path,
-        metavar="PATH", help="Recording and transcript directory (default: recordings beside selfbot.py).")
+        metavar="PATH", help="Recording and transcript directory (default: ./recordings).")
     add("--whisper-model", env="WHISPER_MODEL", dest="whisper_model",
         type=lambda value: value.strip().lower() or defaults.whisper_model,
         help="Default transcription model (default: turbo).")
@@ -299,8 +303,11 @@ def parse_startup(parser, argv=None):
     token = (values.pop("token") or "").strip()
     if not token:
         parser.error("set DISCORD_USER_TOKEN or pass --discord-user-token")
+    # An installed console script has no "beside the code" directory to fall back
+    # on, so an unset --recordings-dir means ./recordings in the working directory.
+    recordings_dir = values["recordings_dir"] or Path.cwd() / "recordings"
     try:
-        values["recordings_dir"] = values["recordings_dir"].expanduser().absolute()
+        values["recordings_dir"] = Path(recordings_dir).expanduser().absolute()
     except RuntimeError as error:
         parser.error(f"--recordings-dir: {error}")
     # argparse only applies `type` to command-line values, not to environment

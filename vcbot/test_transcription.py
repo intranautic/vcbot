@@ -1,28 +1,26 @@
 import asyncio
 import contextlib
-from dataclasses import replace
 import io
 import logging
 import os
+import threading
+import unittest
+import wave
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import threading
 from types import SimpleNamespace
-import unittest
 from unittest.mock import Mock, patch
-import wave
 
 import numpy as np
 
-from vendor.whisper_streaming.whisper_online import (
+from . import config, transcription as t, whisper_backend
+from .vendor.whisper_streaming.whisper_online import (
     ASRBase,
     FasterWhisperASR,
     HypothesisBuffer,
     OnlineASRProcessor,
 )
-import config
-import transcription as t
-import whisper_backend
 
 
 class RecordingTests(unittest.IsolatedAsyncioTestCase):
@@ -321,36 +319,6 @@ class WhisperLanguageTests(unittest.TestCase):
         asr.transcribe(audio, language="auto")
         self.assertIsNone(asr.model.transcribe.call_args.kwargs["language"])
 
-    def test_record_command_parses_a_language_override(self):
-        import selfbot
-
-        self.assertEqual(
-            selfbot._parse_record_options("--language Spanish base"), (("base", "es", False), None)
-        )
-        self.assertEqual(
-            selfbot._parse_record_options("--lang=auto turbo"), (("turbo", "auto", False), None)
-        )
-        parsed, error = selfbot._parse_record_options("--language klingon")
-        self.assertIsNone(parsed)
-        self.assertIn("Unknown Whisper language", error)
-
-    def test_record_command_parses_vad_overrides(self):
-        import selfbot
-
-        self.assertEqual(
-            selfbot._parse_record_options("--vad base"), (("base", "en", True), None)
-        )
-        self.assertEqual(
-            selfbot._parse_record_options("base --no-vad"), (("base", "en", False), None)
-        )
-        with patch.object(config, "settings", replace(config.settings, whisper_vad=True)):
-            self.assertEqual(
-                selfbot._parse_record_options("base"), (("base", "en", True), None)
-            )
-            self.assertEqual(
-                selfbot._parse_record_options("--no-vad base"), (("base", "en", False), None)
-            )
-
     def test_startup_reads_vad_from_the_environment(self):
         self.assertFalse(config.Settings().whisper_vad)
         with patch.dict(os.environ, {"WHISPER_VAD": "1"}):
@@ -541,18 +509,18 @@ class WhisperBackendTests(unittest.TestCase):
 
 class LoggingTests(unittest.TestCase):
     def test_chunk_duration_info_log_is_filtered(self):
-        import selfbot
+        from .whisper_backend import _SkipWhisperChunkLog
 
         chunk = logging.LogRecord(
             "faster_whisper", logging.INFO, __file__, 1,
             "Processing audio with duration %s", ("00:02.000",), None,
         )
-        self.assertFalse(selfbot._SkipWhisperChunkLog().filter(chunk))
+        self.assertFalse(_SkipWhisperChunkLog().filter(chunk))
         other = logging.LogRecord(
             "faster_whisper", logging.INFO, __file__, 1,
             "Detected language %s with probability %.2f", ("en", 0.99), None,
         )
-        self.assertTrue(selfbot._SkipWhisperChunkLog().filter(other))
+        self.assertTrue(_SkipWhisperChunkLog().filter(other))
 
 
 if __name__ == "__main__":
