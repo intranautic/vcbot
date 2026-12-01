@@ -19,15 +19,16 @@ make install                 # or: .venv/bin/pip install -e ".[dev]"
 editable mode, which also puts the `vcbot` command on the environment's `PATH`.
 
 CPU transcription needs no CUDA libraries. For NVIDIA GPU transcription,
-install CUDA 12 cuBLAS and cuDNN 9. On Linux or WSL, the bot loads them
-from the system or from NVIDIA's wheels installed in the same Python
-environment:
+install CUDA 12 cuBLAS and cuDNN 9. The bot loads them from the system or
+from NVIDIA's wheels installed in the same Python environment:
 
 ```sh
 make install-cuda            # or: .venv/bin/pip install -e ".[cuda]"
 ```
 
-On Windows, make the CUDA and cuDNN DLLs available on `PATH`.
+On Windows, install the same wheel set with
+`.venv\Scripts\pip install -e ".[cuda]"`, or make the CUDA and cuDNN DLLs
+available on `PATH`.
 
 Set `DISCORD_USER_TOKEN` in the environment and run `vcbot`. From a checkout that
 is not installed, `python -m vcbot` is equivalent.

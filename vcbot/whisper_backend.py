@@ -2,6 +2,7 @@
 
 import ctypes
 import logging
+import os
 import sys
 from importlib.metadata import PackageNotFoundError, files
 from types import SimpleNamespace
@@ -123,34 +124,65 @@ def _check_cuda_libraries():
     # during inference. Catch missing libraries before accepting a recording.
     if sys.platform == "win32":
         libraries = (
-            ("cublas64_12.dll", None),
-            ("cudnn64_9.dll", None),
-            ("cudnn_ops64_9.dll", None),
+            ("cublas64_12.dll", "nvidia-cublas-cu12"),
+            ("cudnn64_9.dll", "nvidia-cudnn-cu12"),
+            ("cudnn_ops64_9.dll", "nvidia-cudnn-cu12"),
         )
-        options = {"winmode": 0}  # Include directories on PATH.
     else:
         libraries = (
             ("libcublas.so.12", "nvidia-cublas-cu12"),
             ("libcudnn.so.9", "nvidia-cudnn-cu12"),
             ("libcudnn_ops.so.9", "nvidia-cudnn-cu12"),
         )
-        options = {}
     for library, package in libraries:
+        _load_cuda_library(library, package)
+
+
+def _load_cuda_library(library, package):
+    """Load one CUDA library, preferring the copy an NVIDIA wheel provides.
+
+    Wheel DLLs are not on PATH, and a CUDA toolkit on PATH can shadow them
+    with an older version, so make the wheel's directory searchable first.
+    """
+    if sys.platform == "win32":
+        _add_windows_dll_directory(package, library)
+        path = _wheel_library_path(package, library)
+        attempts = [(library, {})]
+        if path is not None:
+            attempts.append((str(path), {}))
+        # A toolkit install only exposes the DLLs on PATH, which the default
+        # loader flags ignore, so fall back to the plain loader.
+        attempts.append((library, {"winmode": 0}))
+    else:
+        attempts = [(library, {})]
+        path = _wheel_library_path(package, library)
+        if path is not None:
+            # Preload by absolute path so CTranslate2 can subsequently open
+            # the same library by SONAME without LD_LIBRARY_PATH.
+            attempts.append((str(path), {"mode": ctypes.RTLD_GLOBAL}))
+    error = None
+    for name, options in attempts:
         try:
-            try:
-                ctypes.CDLL(library, **options)
-            except OSError:
-                path = _wheel_library_path(package, library) if sys.platform == "linux" else None
-                if path is None:
-                    raise
-                # Preload by absolute path so CTranslate2 can subsequently
-                # open the same library by SONAME without LD_LIBRARY_PATH.
-                ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
-        except OSError as error:
-            raise WhisperBackendError(
-                f"Could not load `{library}` ({error}). Install CUDA 12 cuBLAS and cuDNN 9 "
-                "as described in the README, or start with --whisper-backend cpu."
-            ) from error
+            ctypes.CDLL(name, **options)
+            return
+        except OSError as caught:
+            error = caught
+    raise WhisperBackendError(
+        f"Could not load `{library}` ({error}). Install CUDA 12 cuBLAS and cuDNN 9 "
+        "as described in the README, or start with --whisper-backend cpu."
+    ) from error
+
+
+# The loader drops a directory registered with os.add_dll_directory when its
+# handle is closed, so keep the handles alive for the process lifetime.
+_windows_dll_directories = {}
+
+
+def _add_windows_dll_directory(package, library):
+    path = _wheel_library_path(package, library)
+    if path is None or path.parent in _windows_dll_directories:
+        return
+    _windows_dll_directories[path.parent] = os.add_dll_directory(str(path.parent))
 
 
 def _wheel_library_path(package, library):

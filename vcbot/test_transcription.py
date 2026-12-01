@@ -518,6 +518,38 @@ class WhisperBackendTests(unittest.TestCase):
         self.assertEqual(model.call_args.kwargs["compute_type"], "int8")
         self.assertEqual(model.call_args.kwargs["cpu_threads"], whisper_backend._cpu_threads())
 
+    def test_windows_cuda_library_falls_back_to_wheel_dll(self):
+        wheel = Path("nvidia/cudnn/bin/cudnn_ops64_9.dll")
+        loader = Mock(side_effect=[OSError("missing"), Mock()])
+        with patch.object(whisper_backend.sys, "platform", "win32"), \
+             patch.object(whisper_backend, "_add_windows_dll_directory") as register, \
+             patch.object(whisper_backend, "_wheel_library_path", return_value=wheel), \
+             patch.object(whisper_backend.ctypes, "CDLL", loader):
+            whisper_backend._load_cuda_library("cudnn_ops64_9.dll", "nvidia-cudnn-cu12")
+        register.assert_called_once_with("nvidia-cudnn-cu12", "cudnn_ops64_9.dll")
+        self.assertEqual(loader.call_args.args, (str(wheel),))
+
+    def test_missing_cuda_library_reports_install_guidance(self):
+        with patch.object(whisper_backend.sys, "platform", "win32"), \
+             patch.object(whisper_backend, "_add_windows_dll_directory"), \
+             patch.object(whisper_backend, "_wheel_library_path", return_value=None), \
+             patch.object(whisper_backend.ctypes, "CDLL", side_effect=OSError("missing")):
+            with self.assertRaisesRegex(
+                whisper_backend.WhisperBackendError,
+                "cudnn_ops64_9.dll.*--whisper-backend cpu",
+            ):
+                whisper_backend._load_cuda_library("cudnn_ops64_9.dll", "nvidia-cudnn-cu12")
+
+    def test_windows_wheel_directory_is_registered_once(self):
+        wheel = Path("nvidia/cudnn/bin/cudnn64_9.dll")
+        add_directory = Mock()
+        with patch.object(whisper_backend, "os", Mock(add_dll_directory=add_directory)), \
+             patch.object(whisper_backend, "_wheel_library_path", return_value=wheel), \
+             patch.dict(whisper_backend._windows_dll_directories, {}, clear=True):
+            whisper_backend._add_windows_dll_directory("nvidia-cudnn-cu12", "cudnn64_9.dll")
+            whisper_backend._add_windows_dll_directory("nvidia-cudnn-cu12", "cudnn_ops64_9.dll")
+        add_directory.assert_called_once_with(str(wheel.parent))
+
     def test_streaming_pass_decodes_greedily(self):
         asr = whisper_backend.LocalWhisperASR.__new__(whisper_backend.LocalWhisperASR)
         asr.model = Mock()
