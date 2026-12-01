@@ -239,12 +239,13 @@ class Recording:
     MAX_PENDING = 32
     MAX_QUEUED_BYTES = 60 * PCM_BYTES_PER_SECOND  # Across all speakers in this call.
 
-    def __init__(self, channel, model_name, language=None):
+    def __init__(self, channel, model_name, language=None, vad=None):
         self.streams = get_stream_pool()
         self.model_name = model_name
         self.language = config.normalize_whisper_language(
             config.settings.whisper_language if language is None else language
         )
+        self.vad = config.settings.whisper_vad if vad is None else vad
         self.parallelism = min(self.streams.max_streams, worker_count())
         recordings_dir = config.settings.recordings_dir
         self.chunk_bytes = config.settings.whisper_chunk_seconds * PCM_BYTES_PER_SECOND
@@ -279,6 +280,7 @@ class Recording:
             last = f"{age:.1f}s ago"
         return [
             f"**Recording:** `{self.model_name}` (`{self.language}`) on `{self.streams.device}` · "
+            f"VAD {'on' if self.vad else 'off'} · "
             f"Whisper limit {self.streams.max_streams} · queued chunks {len(self.pending)} "
             f"({self.queued_bytes / PCM_BYTES_PER_SECOND:.1f}s of audio)",
             f"**Voice packets:** {self.rtp_received} received · {self.rtp_decoded} decoded · "
@@ -413,7 +415,7 @@ class Recording:
             user_id = entry.user_id
             stream = self.speaker_streams.get(user_id)
             if stream is None:
-                stream = StreamingTranscriber(self.language)
+                stream = StreamingTranscriber(self.language, self.vad)
             if entry.endpoint:
                 self.speaker_streams.pop(user_id, None)
             else:
@@ -487,10 +489,10 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 if speaker.user_id == user_id:
                     self._flush(self.speakers.pop(ssrc))
 
-    def start_recording(self, model_name, language=None):
+    def start_recording(self, model_name, language=None, vad=None):
         if self.recording:
             return self.recording
-        self.recording = Recording(self.channel, model_name, language=language)
+        self.recording = Recording(self.channel, model_name, language=language, vad=vad)
         self._next_keepalive = 0.0
         self._keepalive_counter = 0
         self._connection.add_socket_listener(self._receive)

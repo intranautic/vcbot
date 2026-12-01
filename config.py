@@ -157,6 +157,7 @@ class Settings:
     recordings_dir: Path = Path(__file__).resolve().parent / "recordings"
     whisper_model: str = "turbo"
     whisper_language: str = "en"
+    whisper_vad: bool = False
     whisper_backend: str = "auto"
     whisper_streams: int | None = None
     whisper_workers: int | None = None
@@ -255,6 +256,11 @@ def argument_parser():
     add("--whisper-language", "--whisper-lang", env="WHISPER_LANGUAGE", dest="whisper_language",
         type=_whisper_language, metavar="CODE|auto",
         help="Default Whisper language code to skip per-chunk detection, or auto (default: en).")
+    parser.add_argument(
+        "--whisper-vad", action=argparse.BooleanOptionalAction,
+        default=os.getenv("WHISPER_VAD") == "1",
+        help="Run Silero VAD over each chunk to drop non-speech before transcription [WHISPER_VAD=1].",
+    )
     add("--whisper-backend", "--whisper-device", env="WHISPER_BACKEND", dest="whisper_backend",
         type=_backend, metavar="{auto,cpu,cuda}", help="Local faster-whisper device (default: auto).")
     add("--whisper-streams", env="WHISPER_STREAMS", dest="whisper_streams", type=_positive_int,

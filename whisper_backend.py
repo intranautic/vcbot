@@ -179,10 +179,11 @@ class StreamingTranscriber:
     _unbound = SimpleNamespace(sep=FasterWhisperASR.sep)
     _max_samples = 30 * OnlineASRProcessor.SAMPLING_RATE
 
-    def __init__(self, language=None):
+    def __init__(self, language=None, vad=None):
         self.language = config.normalize_whisper_language(
             config.settings.whisper_language if language is None else language
         )
+        self.vad = config.settings.whisper_vad if vad is None else vad
         self._online = OnlineASRProcessor(self._unbound)
 
     def push(self, asr, audio):
@@ -193,6 +194,10 @@ class StreamingTranscriber:
             output.append(self.finish())
         previous_language = getattr(asr, "original_language", None)
         asr.original_language = None if self.language == "auto" else self.language
+        kargs = asr.transcribe_kargs
+        had_vad = "vad_filter" in kargs
+        previous_vad = kargs.get("vad_filter")
+        kargs["vad_filter"] = self.vad
         self._online.asr = asr
         try:
             self._online.insert_audio_chunk(audio)
@@ -200,6 +205,10 @@ class StreamingTranscriber:
         finally:
             self._online.asr = self._unbound
             asr.original_language = previous_language
+            if had_vad:
+                kargs["vad_filter"] = previous_vad
+            else:
+                kargs.pop("vad_filter", None)
         return "".join(output)
 
     def finish(self):

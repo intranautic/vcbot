@@ -326,5 +326,21 @@ class WhisperLanguageTests(unittest.TestCase):
         self.assertEqual(asr.original_language, "en")
 
 
+class LoggingTests(unittest.TestCase):
+    def test_chunk_duration_info_log_is_filtered(self):
+        import selfbot
+
+        chunk = logging.LogRecord(
+            "faster_whisper", logging.INFO, __file__, 1,
+            "Processing audio with duration %s", ("00:02.000",), None,
+        )
+        self.assertFalse(selfbot._SkipWhisperChunkLog().filter(chunk))
+        other = logging.LogRecord(
+            "faster_whisper", logging.INFO, __file__, 1,
+            "Detected language %s with probability %.2f", ("en", 0.99), None,
+        )
+        self.assertTrue(selfbot._SkipWhisperChunkLog().filter(other))
+
+
 if __name__ == "__main__":
     unittest.main()
