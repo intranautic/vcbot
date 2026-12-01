@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from functools import partial
 from weakref import WeakValueDictionary
 
@@ -76,6 +77,7 @@ preparing_playback = set()
 preparing_recording = {}
 last_recorded_channel = {}
 remote_voice_clients = WeakValueDictionary()
+vad_default = config.settings.whisper_vad
 
 
 def remote_voice_in_context(ctx):
@@ -127,6 +129,77 @@ def _discard_prepared_audio(task):
     source.cleanup()
 
 
+def _self_audio_settings(settings, user_id):
+    for context in settings.user_audio_settings:
+        if str(context.user_id) == str(user_id):
+            return context.volume, context.muted
+    return None, None
+
+
+async def _restore_self_volume(ctx):
+    """Raise the account's own per-user volume to 100% and unmute it.
+
+    Discord remembers per-user audio context settings across sessions, so a
+    slider left at 0 or a muted user would stay silent during playback.
+    """
+    settings = ctx.bot.settings
+    if settings is None:
+        return
+    user_id = ctx.bot.user.id
+    volume, muted = _self_audio_settings(settings, user_id)
+    if volume is not None and volume >= 99.9 and not muted:
+        return
+    # UserSettings.edit() cannot serialize AudioContext objects, so edit the
+    # proto payload directly and PATCH it back.
+    payload = settings.to_dict()
+    users = payload.setdefault("audio_context_settings", {}).setdefault("user", {})
+    entry = dict(users.get(str(user_id)) or {})
+    entry["volume"] = 100.0
+    entry["muted"] = False
+    entry["modified_at"] = str(int(time.time() * 1000))
+    users[str(user_id)] = entry
+    await ctx.bot.http.edit_proto_settings(1, settings.dict_to_base64(payload))
+
+
+def _self_voice_state(ctx, voice):
+    channel = getattr(voice, "channel", None)
+    guild = getattr(channel, "guild", None)
+    if guild is None:
+        # discord.py-self keeps private call voice states on the client state.
+        return getattr(ctx.bot.user, "voice", None)
+    member = guild.get_member(ctx.bot.user.id)
+    return getattr(member, "voice", None)
+
+
+async def _restore_self_mute(ctx, voice):
+    """Clear the account's self-mute and self-deafen flags for this call.
+
+    Discord persists both flags on the account, so joining while muted would
+    keep the microphone-side playback path silent.
+    """
+    state = _self_voice_state(ctx, voice)
+    if state is not None and not state.self_mute and not state.self_deaf:
+        return
+    channel = voice.channel
+    if channel is None:
+        return
+    guild = getattr(channel, "guild", None)
+    target = guild if guild is not None else ctx.bot
+    await target.change_voice_state(channel=channel, self_mute=False, self_deaf=False)
+
+
+async def prepare_playback(ctx, voice):
+    """Make the account able to hear playback before audio starts."""
+    try:
+        await _restore_self_volume(ctx)
+    except Exception:
+        logger.debug("Could not raise the account's own volume", exc_info=True)
+    try:
+        await _restore_self_mute(ctx, voice)
+    except Exception:
+        logger.debug("Could not clear the account's self-mute state", exc_info=True)
+
+
 async def start_playback(ctx, load_source, *, signal_type, busy_message, missing_message=None):
     """Reserve one playback slot while the source is prepared off the event loop."""
     async with voice_lock:
@@ -155,6 +228,7 @@ async def start_playback(ctx, load_source, *, signal_type, busy_message, missing
                 else:
                     logger.debug("Playback ended (channel=%s)", channel_id)
 
+            await prepare_playback(ctx, voice)
             voice.play(source, signal_type=signal_type, after=after_playback)
             logger.debug("Playback started (channel=%s)", channel_id)
             playing_source, source = source, None
@@ -576,6 +650,7 @@ async def resume(ctx: commands.Context):
         if not voice or not voice.is_connected() or not voice.is_paused():
             await ctx.send("Playback is not paused here.")
             return
+        await prepare_playback(ctx, voice)
         voice.resume()
     await ctx.send("Resumed playback.")
 
@@ -618,7 +693,7 @@ RECORD_USAGE = (
 def _parse_record_options(raw: str | None):
     model_name = None
     language = config.settings.whisper_language
-    vad = config.settings.whisper_vad
+    vad = vad_default
     tokens = (raw or "").strip().split()
     index = 0
     while index < len(tokens):
@@ -719,6 +794,23 @@ async def record(ctx: commands.Context, *, model: str = None):
     )
 
 
+@bot.command()
+async def vad(ctx: commands.Context):
+    """Toggle voice activity detection for the active recording and later ones."""
+    global vad_default
+    async with voice_lock:
+        voice = voice_in_context(ctx)
+        recording = voice.recording if voice is not None else None
+        enabled = not (recording.vad if recording is not None else vad_default)
+        vad_default = enabled
+        if recording is not None:
+            recording.set_vad(enabled)
+    if recording is not None:
+        await ctx.send(f"VAD {'on' if enabled else 'off'} for the current recording.")
+    else:
+        await ctx.send(f"VAD {'on' if enabled else 'off'} for the next `{COMMAND_PREFIX}record`.")
+
+
 @bot.command(usage="n", ignore_extra=False)
 async def log(ctx: commands.Context, n: int):
     """Show the last n transcript lines. Zero or negative integers return no lines."""
@@ -772,9 +864,14 @@ async def leave(ctx: commands.Context):
             response = "There is no active voice connection here."
         else:
             channel_id = getattr(voice.channel, "id", None)
+            finishing = voice.recording is not None or (
+                voice.finishing is not None and not voice.finishing.done()
+            )
             await voice.disconnect()
             logger.debug("Voice left (chat=%s, channel=%s)", ctx.channel.id, channel_id)
             response = "Disconnected from voice."
+            if finishing:
+                response += " The transcript keeps finishing in the background."
 
     await ctx.send(response)
 
@@ -807,9 +904,10 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
 
 def run(token):
     """Configure logging and hand control to the Discord client."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     logging.getLogger("faster_whisper").addFilter(_SkipWhisperChunkLog())
+    # terrible hack.. im sick of it though
+    logging.getLogger("faster_whisper").disabled=True
     if config.settings.debug:
         logger.setLevel(logging.DEBUG)
-        logging.getLogger(f"{__package__}.transcription").setLevel(logging.DEBUG)
     bot.run(token, log_handler=None)

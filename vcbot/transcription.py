@@ -52,6 +52,14 @@ def stream_limit(cuda):
     return config.settings.whisper_streams or (4 if cuda else 2)
 
 
+def _log_finalize_error(task):
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        log.error("Transcript finalization failed after leaving voice", exc_info=error)
+
+
 _executor = None
 _stream_pool = None
 _io_executor = None
@@ -307,6 +315,13 @@ class Recording:
             f"**WAV writes:** {'error' if self.audio_error else 'no errors'}",
             f"**Transcript writes:** {'error' if self.transcript_error else 'no errors'}",
         ]
+
+    def set_vad(self, enabled):
+        """Apply a VAD toggle to open speaker streams as well as later chunks."""
+        self.vad = bool(enabled)
+        for stream in self.speaker_streams.values():
+            stream.vad = self.vad
+        return self.vad
 
     def save_chunk(self, user_id, pcm, *, endpoint=True):
         """Archive the PCM and transfer ownership of its buffer to the queue."""
@@ -682,8 +697,9 @@ class TranscribingVoiceClient(discord.VoiceClient):
             super().cleanup()
 
     async def disconnect(self, *, force=False):
-        try:
-            await super().disconnect(force=force)
-        finally:
-            if self.finishing:
-                await asyncio.shield(self.finishing)
+        await super().disconnect(force=force)
+        finishing = self.finishing
+        if finishing is not None and not finishing.done():
+            # Do not hold the caller (and the leave reply) hostage to Whisper
+            # draining its backlog; the worker keeps writing after the call ends.
+            finishing.add_done_callback(_log_finalize_error)

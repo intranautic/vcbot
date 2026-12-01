@@ -10,8 +10,9 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import discord
 import numpy as np
 
 from . import config, transcription as t, whisper_backend
@@ -144,6 +145,31 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("VAD on", recording.diagnostics()[0])
         finally:
             await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_set_vad_updates_open_streams(self):
+        recording = t.Recording(self.channel, "base", vad=False)
+        recording.speaker_streams[7] = SimpleNamespace(vad=False, finish=lambda: "")
+        try:
+            self.assertTrue(recording.set_vad(True))
+            self.assertTrue(recording.vad)
+            self.assertTrue(recording.speaker_streams[7].vad)
+            self.assertIn("VAD on", recording.diagnostics()[0])
+            self.assertFalse(recording.set_vad(False))
+            self.assertFalse(recording.speaker_streams[7].vad)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_disconnect_does_not_wait_for_transcript_drain(self):
+        client = object.__new__(t.TranscribingVoiceClient)
+        client.finishing = asyncio.create_task(asyncio.sleep(30))
+        try:
+            with patch.object(discord.VoiceClient, "disconnect", new=AsyncMock()):
+                await asyncio.wait_for(client.disconnect(), 1)
+            self.assertFalse(client.finishing.done())
+        finally:
+            client.finishing.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await client.finishing
 
     async def test_coalesced_chunk_is_transcribed_in_one_pass(self):
         self.pool.run.side_effect = lambda _name, operation, audio: operation(None, audio)

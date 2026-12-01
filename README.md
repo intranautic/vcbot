@@ -86,9 +86,10 @@ other users can invoke `@mention >tts ...`.
 | `>pause`, `>resume`, `>skip` | Control active playback. Recording continues independently. |
 | `>models` | List the model names accepted by `>record`, including models that download on first use. |
 | `>record [--language <code\|auto>] [--vad\|--no-vad] [model]` | Start recording and transcribing the active call. The language defaults to the configured `en` and skips per-chunk language detection. VAD defaults to the configured value. |
+| `>vad` | Toggle Silero VAD on or off. Applies to the active recording immediately and becomes the default for later recordings. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
 | `>stop` | Finish writing the recording and transcript without leaving voice. |
-| `>leave` | Disconnect and finish any active recording. |
+| `>leave` | Disconnect immediately. Any active recording keeps finalizing its transcript in the background; use `>stop` first if you want to wait for it. |
 
 In a server, try `>join General Voice` or pass a channel mention or ID. With
 no argument, `>join` uses the voice channel whose chat you are typing in
