@@ -1,3 +1,3 @@
 """Discord voice selfbot with local Whisper streaming transcription."""
 
-__version__ = "0.0.2"
+__version__ = "0.0.3"
