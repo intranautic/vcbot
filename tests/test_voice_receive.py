@@ -13,8 +13,8 @@ from vcbot import transcription
 class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.recording = SimpleNamespace(
-            rtp_received=0, rtp_decoded=0, rtp_errors=0, rtp_lost=0, rtp_reordered=0,
-            rtp_duplicates=0, pause_seconds=1, chunk_bytes=100,
+            rtp_received=0, rtp_decoded=0, rtp_errors=0, rtp_lost=0, rtp_late=0,
+            rtp_reordered=0, rtp_duplicates=0, pause_seconds=1, chunk_bytes=100,
             excluded=set(), resumed_at={}, save_chunk=Mock(),
             add_marker=Mock(), channel_id=17, started_at=9,
         )
@@ -30,7 +30,8 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         )
         for name in (
             "_accept_frame", "_decode_frame", "_release_contiguous", "_release_buffered",
-            "_release_jitter", "_reset_jitter", "_drain_jitter",
+            "_release_jitter", "_reset_jitter", "_drain_jitter", "_retire_speaker",
+            "_report_gap",
         ):
             setattr(self.voice, name, partial(getattr(transcription.TranscribingVoiceClient, name), self.voice))
         self.voice._cancel_jitter_timer = transcription.TranscribingVoiceClient._cancel_jitter_timer
