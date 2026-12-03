@@ -605,7 +605,7 @@ class Recording:
                 wav_backlog,
             ]
         if self.gap_history:
-            recent = self.gap_history[-5:]
+            recent = list(self.gap_history)[-5:]
             timeline = " · ".join(
                 f"{format_timestamp(entry['time'])} user {entry['speaker']} "
                 f"({entry['packets']} packet(s))"

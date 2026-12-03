@@ -132,6 +132,60 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.recording.rtp_lost, 1)
         self.assertEqual(self.speaker.sequence, 102)
 
+    async def test_filling_a_gap_cancels_the_stale_jitter_timer(self):
+        order = []
+        self.speaker.decoder.decode.side_effect = lambda opus: (order.append(opus), b"\x01\x02\x03\x04")[1]
+        self.decode(self.make_packet(100, b"100"))
+        self.decode(self.make_packet(102, b"102"))
+        timer = self.speaker.jitter_timer
+        self.assertIsNotNone(timer)
+        self.decode(self.make_packet(101, b"101"))
+        self.assertEqual(order, [b"100", b"101", b"102"])
+        self.assertIsNone(self.speaker.jitter_timer)
+        timer.cancel.assert_called_once()
+        self.assertEqual(self.recording.rtp_lost, 0)
+
+    async def test_packet_arriving_after_timer_release_is_late_not_duplicate(self):
+        order = []
+        self.speaker.decoder.decode.side_effect = lambda opus: (order.append(opus), b"\x01\x02\x03\x04")[1]
+        self.decode(self.make_packet(100, b"100"))
+        self.decode(self.make_packet(102, b"102"))
+        self.voice._release_jitter(self.speaker)
+        self.decode(self.make_packet(101, b"101"))
+        self.assertEqual(order, [b"100", b"102"])
+        self.assertEqual(self.recording.rtp_late, 1)
+        self.assertEqual(self.recording.rtp_duplicates, 0)
+        self.assertEqual(self.recording.rtp_lost, 1)
+        self.assertEqual(self.recording.rtp_decoded, 2)
+
+    async def test_large_gap_is_reported_as_a_gap_marker(self):
+        self.decode(self.make_packet(100, b"100"))
+        self.decode(self.make_packet(110, b"110"))
+        self.assertEqual(self.recording.rtp_lost, 9)
+        self.recording.add_marker.assert_called_once()
+        kind, label = self.recording.add_marker.call_args.args
+        self.assertEqual((kind, label), ("gap", "9 packet(s) missing"))
+        self.assertEqual(self.recording.add_marker.call_args.kwargs["user_id"], 42)
+
+    async def test_small_gap_stays_out_of_the_marker_timeline(self):
+        self.decode(self.make_packet(100, b"100"))
+        self.decode(self.make_packet(106, b"106"))
+        self.assertEqual(self.recording.rtp_lost, 5)
+        self.recording.add_marker.assert_not_called()
+
+    async def test_idle_resync_counts_held_jitter_as_lost(self):
+        order = []
+        self.speaker.decoder.decode.side_effect = lambda opus: (order.append(opus), b"\x01\x02\x03\x04")[1]
+        self.decode(self.make_packet(100, b"100"))
+        self.decode(self.make_packet(102, b"102"))
+        self.assertEqual(order, [b"100"])
+        self.voice.loop.time.return_value = 20
+        self.decode(self.make_packet(200, b"200"))
+        self.assertEqual(order, [b"100", b"200"])
+        self.assertEqual(self.recording.rtp_lost, 1)
+        self.assertFalse(self.speaker.jitter)
+        self.assertEqual(self.speaker.sequence, 200)
+
     async def test_missing_opus_is_reported_before_recording_starts(self):
         voice = SimpleNamespace(recording=None, channel=SimpleNamespace(id=17))
         with patch.object(discord.opus, "Decoder", side_effect=discord.opus.OpusNotLoaded()):
@@ -215,3 +269,20 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.voice.speakers, {9: other})
         self.assertEqual(self.voice._flush.call_count, 2)
         self.assertTrue(all(call.kwargs == {"force": True} for call in self.voice._flush.call_args_list))
+
+    async def test_new_ssrc_for_same_user_retires_the_stale_stream(self):
+        stale = self.speaker
+        stale.sequence = 100
+        stale.recent_audio.append((9.5, b"\x01\x02"))
+        self.voice.speakers[7] = stale
+        ws = SimpleNamespace(READY=2, SPEAKING=5, CLIENT_DISCONNECT=13)
+        await transcription.TranscribingVoiceClient._voice_event(
+            self.voice, ws, {"op": ws.SPEAKING, "d": {"ssrc": "8", "user_id": "42"}},
+        )
+        self.assertNotIn(7, self.voice.speakers)
+        replacement = self.voice.speakers[8]
+        self.assertEqual(replacement.user_id, 42)
+        self.assertIsNone(stale.decoder)
+        self.assertFalse(stale.recent_audio)
+        self.assertIsNone(stale.sequence)
+        self.voice._flush.assert_called_once_with(stale, force=True)

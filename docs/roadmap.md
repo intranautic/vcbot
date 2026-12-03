@@ -19,14 +19,14 @@
 - [x] Fix TUI level meters: read `voice.level_snapshot(now)` instead of `recording.level_snapshot(now)`, and test against a real `Recording`.
 - [x] Fix the `chunk.captured_at is None` crash in transcript finalization; give every queued chunk a capture time or handle missing metadata explicitly.
 - [x] Account for frames discarded when the jitter buffer resynchronizes after an idle gap: count them as lost and write gap markers instead of dropping them silently.
-- [ ] Cancel a stale jitter timer when a gap fills, and classify packets arriving after timer release as late rather than duplicate.
+- [x] Cancel a stale jitter timer when a gap fills, and classify packets arriving after timer release as late rather than duplicate.
 - [x] Record the actual end of captured audio after finalization, and distinguish the stop request from the final write.
 - [x] Classify sessions with recoverable transcription errors as `partial` and store the error count instead of marking the whole session `failed`.
 - [x] Exclude `gap` markers from subtitles by default and only record gaps of eight or more packets.
-- [ ] Coalesce gap markers by speaker and time window.
-- [ ] Expose jitter depth, loss percentage, and a gap timeline in `>stats` and `>sessions show`.
-- [ ] Replace a speaker's stale decoder and recent-audio window when a new SSRC arrives for the same user.
-- [ ] Reuse `input_level` for TUI meters so int16 `-32768` cannot overflow.
+- [x] Coalesce gap markers by speaker and time window.
+- [x] Expose jitter depth, loss percentage, and a gap timeline in `>stats` and `>sessions show`.
+- [x] Replace a speaker's stale decoder and recent-audio window when a new SSRC arrives for the same user.
+- [x] Reuse `input_level` for TUI meters so int16 `-32768` cannot overflow.
 - [x] Make transcript writes independent of the next Whisper dispatch; errors are already captured inside `_write_line`.
 
 ## 2. Local session archive

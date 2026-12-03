@@ -1,4 +1,5 @@
 import asyncio
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -567,3 +568,28 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke_command("retranscribe", args="session --from 2:00 --to 1:00")
         self.assertIn("Invalid retranscription options", self.ctx.send.await_args.args[0])
         self.assertIn("--from TIME", self.ctx.send.await_args.args[0])
+
+    async def test_sessions_show_prints_a_gap_timeline_separately(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        session = root / "20260101T000000Z-17-abc"
+        session.mkdir()
+        (session / "transcript.txt").write_text("User (42): hello\n", encoding="utf-8")
+        (session / "status").write_text("complete\n", encoding="ascii")
+        (session / "markers.jsonl").write_text(
+            "\n".join(json.dumps(record) for record in (
+                {"time": 2.0, "kind": "gap", "speaker": 42, "packets": 9,
+                 "label": "9 packet(s) missing"},
+                {"time": 1.0, "kind": "mark", "label": "intro"},
+            )) + "\n",
+            encoding="utf-8",
+        )
+        ctx = object.__new__(app.TerminalContext)
+        ctx.send = AsyncMock()
+        with patch.object(config, "settings", config.Settings(recordings_dir=root)):
+            await app.sessions.callback(ctx, args=f"show {session.name}")
+        output = ctx.send.await_args.args[0]
+        self.assertIn("**Gap timeline:** 1 event(s) · 9 packet(s) missing", output)
+        self.assertIn("[00:00:02] user 42 · 9 packet(s) missing", output)
+        self.assertIn("**Timeline**", output)
+        self.assertIn("[00:00:01] mark: intro", output)
+        self.assertNotIn("[00:00:02] gap", output)

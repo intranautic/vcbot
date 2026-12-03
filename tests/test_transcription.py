@@ -198,6 +198,36 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OSError):
             await recording.finish()
 
+    async def test_gap_markers_coalesce_per_speaker_within_the_window(self):
+        recording = t.Recording(self.channel, None)
+        start = recording.started_at
+        recording.report_gap(1, 8, at=start + 1)
+        recording.report_gap(1, 4, at=start + 1.2)
+        recording.report_gap(1, 9, at=start + 3)
+        recording.report_gap(2, 6, at=start + 1.1)
+        self.assertEqual(len(recording.pending_gaps), 2)
+        await recording.finish()
+        gaps = [marker for marker in read_markers(recording.directory) if marker.get("kind") == "gap"]
+        gaps.sort(key=lambda gap: gap["time"])
+        self.assertEqual([(gap["speaker"], gap["packets"]) for gap in gaps], [(1, 12), (2, 6), (1, 9)])
+        self.assertTrue(all("packet(s) missing" in gap["label"] for gap in gaps))
+
+    async def test_health_exposes_jitter_loss_and_gap_timeline(self):
+        recording = t.Recording(self.channel, None)
+        recording.rtp_decoded = 90
+        recording.rtp_lost = 10
+        recording.rtp_late = 2
+        speaker = t.Speaker(1, jitter={1: (1, b"a", 1.0), 2: (2, b"b", 1.0)})
+        recording.report_gap(1, 10, at=recording.started_at + 2)
+        recording.flush_gaps()
+        health = "\n".join(recording.health([speaker], recording.started_at + 3))
+        self.assertIn("2 held in jitter", health)
+        self.assertIn("10 lost (10.0%)", health)
+        self.assertIn("2 late", health)
+        self.assertIn("Gap timeline", health)
+        self.assertIn("user 1 (10 packet(s))", health)
+        await recording.finish()
+
     async def test_busy_speaker_does_not_block_other_speakers_or_reorder_endpoints(self):
         entered = asyncio.Event()
         second_finished = asyncio.Event()
