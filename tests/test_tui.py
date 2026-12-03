@@ -1,0 +1,139 @@
+import asyncio
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+from textual import events
+from textual.widgets import Input, Static
+
+from vcbot import main
+from vcbot.terminal import run_terminal
+from vcbot.tui import LiveConsole, OutputLog
+
+
+class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_quit_closes_the_live_client(self):
+        bot = AsyncMock()
+        gateway_started = asyncio.Event()
+
+        async def start(token):
+            gateway_started.set()
+            await asyncio.Future()
+
+        bot.start.side_effect = start
+        bot.is_ready = Mock(return_value=False)
+        bot.voice_clients = []
+        dashboard = LiveConsole(bot, ">")
+
+        async def run_dashboard():
+            async with dashboard.run_test() as pilot:
+                await gateway_started.wait()
+                dashboard.query_one(Input).value = ":quit"
+                await pilot.press("enter")
+                self.assertFalse(dashboard.is_running)
+
+        await asyncio.wait_for(run_terminal(bot, "token", ">", run_console=run_dashboard), timeout=5)
+        bot.start.assert_awaited_once_with("token")
+        bot.close.assert_awaited_once()
+
+    async def test_dashboard_drains_cancelled_command_before_gateway_close(self):
+        bot = AsyncMock()
+
+        async def start(_):
+            await asyncio.Future()
+
+        bot.start.side_effect = start
+        dashboard = LiveConsole(bot, ">")
+        started = asyncio.Event()
+        cleaned = asyncio.Event()
+
+        async def command(_):
+            started.set()
+            try:
+                await asyncio.Future()
+            finally:
+                await asyncio.sleep(0)
+                cleaned.set()
+
+        async def run_app():
+            dashboard.command_task = asyncio.create_task(command("join"))
+            await started.wait()
+
+        async def close():
+            self.assertTrue(cleaned.is_set())
+
+        bot.close.side_effect = close
+        with patch.object(dashboard, "run_async", side_effect=run_app):
+            await run_terminal(bot, "token", ">", run_console=dashboard.run_live)
+        bot.close.assert_awaited_once()
+
+    async def test_stop_is_available_while_record_is_pending(self):
+        bot = Mock(voice_clients=[])
+        bot.is_ready.return_value = False
+        dashboard = LiveConsole(bot, ">")
+        loading = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def execute(line):
+            if line == "record base":
+                loading.set()
+                await stopped.wait()
+            elif line == "stop":
+                stopped.set()
+            return True
+
+        with patch.object(dashboard.commands, "execute", side_effect=execute):
+            async with dashboard.run_test() as pilot:
+                field = dashboard.query_one(Input)
+                field.value = "record base"
+                await pilot.press("enter")
+                await asyncio.wait_for(loading.wait(), 2)
+                field.value = "stop"
+                await pilot.press("enter")
+                await asyncio.wait_for(stopped.wait(), 2)
+                await dashboard.command_task
+
+    async def test_existing_command_invocation_and_live_transcript_output(self):
+        bot = main.SelfBot(command_prefix=main.command_prefix, user_bot=True)
+        await self.enterAsyncContext(bot)
+        bot._connection.user = SimpleNamespace(id=1)
+        bot._ready.set()
+        bot.add_command(main.bot.get_command("ping").copy())
+        with patch.object(bot.http, "send_message", new_callable=AsyncMock) as send:
+            dashboard = LiveConsole(bot, main.COMMAND_PREFIX)
+            async with dashboard.run_test() as pilot:
+                dashboard.query_one(Input).value = "ping"
+                await pilot.press("enter")
+                dashboard.query_one(OutputLog).post_message(events.Print("Speaker: hello\n"))
+                await pilot.pause()
+                lines = "\n".join(line.text for line in dashboard.query_one(OutputLog).lines)
+                self.assertIn("Pong", lines)
+                self.assertIn("Speaker: hello", lines)
+                send.assert_not_awaited()
+
+    async def test_status_tracks_reconnects_and_reports_recording_health(self):
+        voice = Mock()
+        voice.channel = "General"
+        voice.guild = None
+        voice.is_connected.return_value = True
+        voice.is_playing.return_value = True
+        voice.is_paused.return_value = False
+        voice.recording.audio_only = True
+        voice.recording.health.return_value = ["**WAV writes:** 12.0s saved · OK"]
+        voice.speakers = {1: object()}
+        bot = Mock(voice_clients=[voice], latency=0.042)
+        bot.is_ready.return_value = False
+        dashboard = LiveConsole(bot, ">")
+        ctx = SimpleNamespace(bot=bot, guild=None, channel=dashboard.commands.channel, author=bot.user)
+        bot.voice_client = None
+        with patch.object(dashboard.commands, "command_context", new=AsyncMock(return_value=ctx)):
+            async with dashboard.run_test():
+                gateway = dashboard.query_one("#gateway", Static)
+                self.assertIn("reconnecting", str(gateway.content))
+                bot.is_ready.return_value = True
+                await dashboard.refresh_status()
+                self.assertIn("42 ms", str(gateway.content))
+                status = str(dashboard.query_one("#voice", Static).content)
+                self.assertIn("General · Connected", status)
+                self.assertIn("Playback: Playing", status)
+                self.assertIn("WAV writes: 12.0s saved", status)

@@ -51,7 +51,7 @@ def _read_session(directory):
         status = "archived"
     except (OSError, UnicodeError):
         status = "unknown"
-    if status not in ("active", "complete", "failed", "archived"):
+    if status not in ("active", "complete", "partial", "failed", "archived"):
         status = "unknown"
     return Session(directory, int(channel), started, status, audio_only)
 

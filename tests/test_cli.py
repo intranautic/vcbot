@@ -64,3 +64,15 @@ class CliTests(unittest.TestCase):
             cli.main(["--token", "test-token", "--whisper-model", "tiny", "--interactive"])
         self.assertTrue(config.settings.interactive)
         run.assert_called_once_with("test-token")
+
+    def test_tui_requires_a_terminal_and_is_exclusive_with_interactive(self):
+        run = self.mock_application()
+        for flags, message in (
+            (["--tui"], "--tui requires a terminal"),
+            (["--interactive", "--tui"], "not allowed with argument --interactive"),
+        ):
+            with self.subTest(flags=flags), patch("sys.stdin.isatty", return_value=False), \
+                 redirect_stderr(io.StringIO()) as output, self.assertRaises(SystemExit):
+                cli.main(["--token", "test-token", *flags])
+            self.assertIn(message, output.getvalue())
+        run.assert_not_called()

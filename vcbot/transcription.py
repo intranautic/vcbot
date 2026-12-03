@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from queue import Full, Queue
 from time import perf_counter
 from weakref import WeakValueDictionary
 
@@ -53,6 +54,8 @@ MIN_AUDIBLE_FRAMES = 3
 # Hold at most this much audio per speaker while its previous chunk is still
 # queued or being transcribed, so backpressure cannot grow without bound.
 MAX_HOLD_BYTES = 30 * PCM_BYTES_PER_SECOND
+MAX_WAV_BACKLOG_BYTES = 32 * 1024 * 1024
+MAX_WAV_PART_BYTES = (1 << 32) - 64  # Leave room for RIFF headers; align to a stereo frame.
 LEVEL_WINDOW = 5.0
 
 
@@ -74,6 +77,9 @@ _executor = None
 _stream_pool = None
 _io_executor = None
 _resources_lock = threading.Lock()
+_wav_backlog_lock = threading.Lock()
+_wav_backlog_bytes = 0
+_transcript_echo = None
 _finalizing_recordings = set()
 _open_recordings = WeakValueDictionary()
 
@@ -127,6 +133,37 @@ def get_io_executor():
                 max_workers=1, thread_name_prefix="recording-io"
             )
         return _io_executor
+
+
+def _echo_transcripts(lines):
+    while True:
+        line = lines.get()
+        try:
+            print(line, flush=True)
+        except (OSError, UnicodeError, ValueError):
+            continue
+
+
+def _queue_transcript_echo(line):
+    global _transcript_echo
+    with _resources_lock:
+        if _transcript_echo is None:
+            _transcript_echo = Queue(maxsize=128)
+            threading.Thread(
+                target=_echo_transcripts, args=(_transcript_echo,), name="transcript-echo", daemon=True,
+            ).start()
+    try:
+        _transcript_echo.put_nowait(line)
+    except Full:
+        pass  # Echo is best-effort and must never stall recording.
+
+
+@dataclass(slots=True)
+class WavTrack:
+    writer: wave.Wave_write | None = None
+    part: int = 1
+    size: int = 0
+    failed: bool = False
 
 
 class StreamPool:
@@ -369,6 +406,8 @@ class Recording:
         self.transcription_errors = 0
         self.dropped_bytes = 0
         self.wav_only_bytes = 0
+        self.wav_backlog_bytes = 0
+        self.wav_dropped_bytes = 0
         self.vad_skipped_chunks = 0
         self.latency = {stage: deque(maxlen=256) for stage in LATENCY_STAGES}
         self.first_audio_at = None
@@ -415,11 +454,16 @@ class Recording:
 
     def health(self, speakers, now):
         summary = f"**Recording:** `{self.directory.name}` · {now - self.started_at:.1f}s elapsed"
+        wav_backlog = (
+            f"**WAV backlog:** {self.wav_backlog_bytes / PCM_BYTES_PER_SECOND:.1f}s queued · "
+            f"{self.wav_dropped_bytes / PCM_BYTES_PER_SECOND:.1f}s dropped"
+        )
         if self.audio_only:
             return [
                 f"{summary} · audio only",
                 f"**WAV writes:** {self.wav_only_bytes / PCM_BYTES_PER_SECOND:.1f}s saved · "
                 f"{'error' if self.audio_error else 'OK'}",
+                wav_backlog,
             ]
         buffered = [speaker for speaker in speakers if speaker.pcm]
         work = [chunk for chunk in (*self.pending, *self.inflight_chunks.values()) if chunk.pcm]
@@ -435,6 +479,7 @@ class Recording:
             f"{self.wav_only_bytes / PCM_BYTES_PER_SECOND:.1f}s written to WAV",
             f"**Writes:** WAV {'error' if self.audio_error else 'OK'} · "
             f"transcript {'error' if self.transcript_error else 'OK'}",
+            wav_backlog,
         ]
         stages = []
         for stage, samples in self.latency.items():
@@ -462,10 +507,37 @@ class Recording:
             captured_at = asyncio.get_running_loop().time()
         if self.first_audio_at is None:
             self.first_audio_at = captured_at
-        # Snapshot before the queue can extend or hand off this buffer.
-        snapshot = bytes(pcm)
-        queued = not self.audio_only and self._enqueue_audio(user_id, pcm, endpoint, captured_at)
-        self.io.submit(self._write_audio, user_id, snapshot, not queued)
+        # Snapshot before inference can extend or take ownership of this buffer.
+        global _wav_backlog_bytes
+        size = len(pcm)
+        with _wav_backlog_lock:
+            archive = _wav_backlog_bytes + size <= MAX_WAV_BACKLOG_BYTES
+            if archive:
+                _wav_backlog_bytes += size
+                self.wav_backlog_bytes += size
+            else:
+                self.wav_dropped_bytes += size
+        try:
+            snapshot = bytes(pcm) if archive else None
+            queued = not self.audio_only and self._enqueue_audio(user_id, pcm, endpoint, captured_at)
+            if snapshot is not None:
+                self.io.submit(self._archive_audio, user_id, snapshot, not queued)
+        except BaseException:
+            if archive:
+                self._release_wav_backlog(size)
+            raise
+
+    def _release_wav_backlog(self, size):
+        global _wav_backlog_bytes
+        with _wav_backlog_lock:
+            self.wav_backlog_bytes -= size
+            _wav_backlog_bytes -= size
+
+    def _archive_audio(self, user_id, pcm, wav_only):
+        try:
+            self._write_audio(user_id, pcm, wav_only)
+        finally:
+            self._release_wav_backlog(len(pcm))
 
     def _enqueue_audio(self, user_id, pcm, endpoint, captured_at):
         new_total = self.queued_bytes + len(pcm)
@@ -513,20 +585,31 @@ class Recording:
         )
 
     def _write_audio(self, user_id, pcm, wav_only):
+        track = self.tracks.setdefault(user_id, WavTrack())
+        if track.failed:
+            return
         try:
-            track = self.tracks.get(user_id)
-            if track is None:
-                track = wave.open(str(self.directory / f"{user_id}.wav"), "wb")
-                track.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-                self.tracks[user_id] = track
-            track.writeframes(pcm)
-        except (OSError, ValueError, wave.Error) as error:
+            remaining = memoryview(pcm)
+            while remaining:
+                if track.size == MAX_WAV_PART_BYTES:
+                    track.writer.close()
+                    track.writer = None
+                    track.part += 1
+                    track.size = 0
+                if track.writer is None:
+                    suffix = "" if track.part == 1 else f".part{track.part:04d}"
+                    track.writer = wave.open(str(self.directory / f"{user_id}{suffix}.wav"), "wb")
+                    track.writer.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                size = min(len(remaining), MAX_WAV_PART_BYTES - track.size)
+                track.writer.writeframes(remaining[:size])
+                track.size += size
+                if wav_only:
+                    self.wav_only_bytes += size
+                remaining = remaining[size:]
+        except (OSError, ValueError, wave.Error, struct.error) as error:
+            track.failed = True
             if self.audio_error is None:
-                log.exception("Could not save audio for user %s", user_id)
                 self.audio_error = error
-        else:
-            if wav_only:
-                self.wav_only_bytes += len(pcm)
 
     def _write_line(self, line):
         try:
@@ -535,21 +618,18 @@ class Recording:
         except (OSError, UnicodeError) as error:
             if self.transcript_error is None:
                 self.transcript_error = error
-                log.exception("Could not save transcript for channel %s", self.channel_id)
         else:
             self.transcript_lines += 1
         if self.echo_transcript:
-            try:
-                print(line, flush=True)
-            except (OSError, UnicodeError, ValueError):
-                self.echo_transcript = False
-                log.warning("Terminal output unavailable; disabling transcript echo")
+            _queue_transcript_echo(line)
 
     def _close_files(self):
         for track in self.tracks.values():
+            if track.writer is None:
+                continue
             try:
-                track.close()
-            except (OSError, ValueError, wave.Error) as error:
+                track.writer.close()
+            except (OSError, ValueError, wave.Error, struct.error) as error:
                 if self.audio_error is None:
                     self.audio_error = error
         if self.transcript is not None:
@@ -572,18 +652,25 @@ class Recording:
                 chunk = self.inflight_chunks.pop(user_id, None)
                 try:
                     result = future.result()
-                    text = result[user_id] if self.streams.device == ROCM_DEVICE else result
                 except Exception:
                     self.transcription_errors += 1
                     log.exception("Transcription failed for user %s", user_id)
                     continue
+                if self.streams.device == ROCM_DEVICE:
+                    text, error = result[user_id]
+                    if error is not None:
+                        self.transcription_errors += 1
+                        log.error("Transcription failed for user %s", user_id, exc_info=error)
+                else:
+                    text = result
                 if text:
                     now = loop.time()
                     if self.first_text_latency is None and self.first_audio_at is not None:
                         self.first_text_latency = now - self.first_audio_at
                     if chunk is not None and chunk.captured_at is not None:
                         chunk.timings["text_ready"] = now - chunk.captured_at
-                    self.io.submit(
+                    await loop.run_in_executor(
+                        self.io,
                         self._write_line,
                         f"{self._speaker_name(channel, user_id)} ({user_id}): {text}",
                     )
@@ -701,8 +788,14 @@ class Recording:
         inputs = []
         chunks = []
         results = {}
+        errors = {}
         for stream, chunk in batch:
-            results[chunk.user_id], audio = self._gate_chunk(stream, chunk)
+            results[chunk.user_id] = ""
+            try:
+                results[chunk.user_id], audio = self._gate_chunk(stream, chunk)
+            except Exception as error:
+                errors[chunk.user_id] = error
+                continue
             if audio is not None:
                 inputs.append((stream, audio))
                 chunks.append(chunk)
@@ -710,13 +803,22 @@ class Recording:
             def push(model, data):
                 return StreamingTranscriber.push_batch(model, data, timings=[chunk.timings for chunk in chunks])
 
-            texts = self._run_inference(push, inputs, chunks)
-            for chunk, text in zip(chunks, texts, strict=True):
-                results[chunk.user_id] += text
+            try:
+                texts, failures = self._run_inference(push, inputs, chunks)
+            except Exception as error:
+                errors.update((chunk.user_id, error) for chunk in chunks)
+            else:
+                for index, (chunk, text) in enumerate(zip(chunks, texts, strict=True)):
+                    results[chunk.user_id] += text
+                    if index in failures:
+                        errors[chunk.user_id] = failures[index]
         for stream, chunk in batch:
-            if chunk.endpoint:
-                results[chunk.user_id] += stream.finish()
-        return {user_id: text.strip() for user_id, text in results.items()}
+            if chunk.endpoint or chunk.user_id in errors:
+                try:
+                    results[chunk.user_id] += stream.finish()
+                except Exception as error:
+                    errors.setdefault(chunk.user_id, error)
+        return {user_id: (text.strip(), errors.get(user_id)) for user_id, text in results.items()}
 
     async def finish(self):
         if self._finish_task is None:
@@ -743,7 +845,7 @@ class Recording:
             if self.transcript_error:
                 raise self.transcript_error
             if not self.transcription_errors:
-                status = "complete"
+                status = "partial" if self.wav_dropped_bytes else "complete"
         finally:
             try:
                 await asyncio.get_running_loop().run_in_executor(self.io, write_status, self.directory, status)

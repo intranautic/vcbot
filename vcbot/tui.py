@@ -3,10 +3,12 @@
 import asyncio
 import logging
 import sys
+from dataclasses import replace
 
-from textual import events, work
+from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
+from textual.theme import BUILTIN_THEMES
 from textual.widgets import Footer, Input, RichLog, Static
 
 from .terminal import NO_CHANNEL, Terminal, clean_output
@@ -50,9 +52,42 @@ class LiveConsole(App):
 
     def __init__(self, bot, prefix):
         super().__init__()
+        mocha = BUILTIN_THEMES["catppuccin-mocha"]
+        theme = replace(mocha, name="catppuccin-mocha-pink", accent=mocha.primary)
+        self.register_theme(theme)
+        self.theme = theme.name
         self.bot = bot
         self.commands = Terminal(bot, prefix, reply=self.write_reply)
-        self.command_pending = False
+        self.command_task = None
+        self.stop_task = None
+        self.command_name = None
+        self.closing = False
+        self.drain_task = None
+
+    async def run_live(self):
+        try:
+            await self.run_async()
+        finally:
+            await self.drain_commands()
+
+    async def drain_commands(self):
+        if self.drain_task is None:
+            self.closing = True
+            self.drain_task = asyncio.create_task(self._cancel_commands())
+        await asyncio.shield(self.drain_task)
+
+    async def _cancel_commands(self):
+        tasks = [task for task in (self.command_task, self.stop_task) if task is not None]
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def action_quit(self):
+        if not self.closing:
+            self.write_reply("Shutting down…")
+            await self.drain_commands()
+            self.exit()
 
     def compose(self) -> ComposeResult:
         yield Static("Discord: Connecting…", id="gateway", markup=False)
@@ -77,26 +112,31 @@ class LiveConsole(App):
 
     async def on_input_submitted(self, event: Input.Submitted):
         line = event.value.strip()
+        if self.closing or not line:
+            return
         if line == ":quit":
-            self.exit()
-        elif line and not self.command_pending:
-            self.command_pending = True
-            event.input.clear()
-            self.write_reply(f"> {line}")
-            self.run_command(line)
-        elif line:
-            self.write_reply("A command is still running. Press Enter again when it finishes.")
+            await self.action_quit()
+            return
+        name = line.split(maxsplit=1)[0].removeprefix(self.commands.prefix)
+        if any(task is not None and not task.done() for task in (self.command_task, self.stop_task)):
+            if name == "stop" and self.command_name == "record" and (self.stop_task is None or self.stop_task.done()):
+                self.stop_task = asyncio.create_task(self.run_command(line))
+            else:
+                self.write_reply("A command is still running. Press Enter again when it finishes.")
+                return
+        else:
+            self.command_name = name
+            self.command_task = asyncio.create_task(self.run_command(line))
+        event.input.clear()
+        self.write_reply(f"> {line}")
 
-    @work
     async def run_command(self, line):
         try:
-            if not await self.commands.execute(line):
-                self.exit()
+            await self.commands.execute(line)
+            if not self.closing:
+                await self.refresh_status()
         except Exception:
             logging.getLogger(__name__).exception("Console command failed")
-        finally:
-            self.command_pending = False
-        await self.refresh_status()
 
     async def refresh_status(self):
         from .main import latency_text, playback_labels, playback_queues, preparing_playback, voice_in_context

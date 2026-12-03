@@ -37,6 +37,7 @@ def _terminal_label(text):
 
 class TerminalContext(commands.Context):
     reply = staticmethod(write_reply)
+    joined_channel = None
 
     async def send(self, content=None, *, file=None, **kwargs):
         if content is not None:
@@ -167,6 +168,7 @@ class Terminal:
         if not line:
             return
         name, *args = line.split(maxsplit=1)
+        channel = None
         if name == "join" and args and not EXPLICIT_JOIN.match(args[0]):
             target = args[0]
             mention = re.fullmatch(r"<#([0-9]{1,20})>", target)
@@ -176,22 +178,25 @@ class Terminal:
                 self.reply(str(error))
                 return
             if channel is not None:
-                self.channel = channel
                 # Guild joins use IDs; a private call joins the selected conversation.
                 line = f"join {channel.guild.id} {channel.id}" if isinstance(channel, discord.VoiceChannel) else "join"
-        ctx = await self.command_context(line)
+        ctx = await self.command_context(line, channel=channel)
         if ctx.command is None:
             if ctx.invoked_with:
                 self.reply("Unknown command. Type help to list commands.")
             return
         await self.bot.invoke(ctx)
+        if ctx.joined_channel is not None:
+            self.channel = ctx.joined_channel
 
-    async def command_context(self, line=""):
-        guild = getattr(self.channel, "guild", None)
+    async def command_context(self, line="", *, channel=None):
+        if channel is None:
+            channel = self.channel
+        guild = getattr(channel, "guild", None)
         # discord.py-self expects a message-shaped source for argument parsing.
         # It stays in memory; TerminalContext.send never uses the Discord HTTP API.
         message = SimpleNamespace(
-            id=0, content=self.prefix + line, channel=self.channel, guild=guild,
+            id=0, content=self.prefix + line, channel=channel, guild=guild,
             author=(guild.me if guild else None) or self.bot.user,
             attachments=[], created_at=discord.utils.utcnow(), edited_at=None, _state=self.bot._connection,
         )

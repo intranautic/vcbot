@@ -103,16 +103,16 @@ class VoiceTree:
 
     async def resolve_join(self, target):
         """Return a browser leaf; let the normal join handler process other targets."""
-        if self.cwd and self.cwd[-1].kind in ("guild", "category", "dms"):
+        explicit_path = target.startswith(("/", "guilds/", "dms/", "./", "../"))
+        if not explicit_path and self.cwd and self.cwd[-1].kind in ("guild", "category", "dms"):
             match = self._match(await self.entries(self.cwd), target, channel=True)
             if match is not None:
                 return match.channel
-        elif not self.cwd and not target.startswith(("/", "guilds/", "dms/", "./", "../")):
-            return None
-        if "/" in target:
+        if explicit_path or ("/" in target and self.cwd):
             folder, _, selector = target.rpartition("/")
             directory = await self.directory(folder or "/")
             match = self._match(await self.entries(directory), selector, channel=True)
             if match is not None:
                 return match.channel
-        raise ValueError("Channel not found here. Use :ls to see channels or :cd to change directories.")
+            raise ValueError("Channel not found here. Use :ls to see channels or :cd to change directories.")
+        return None

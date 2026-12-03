@@ -36,6 +36,7 @@ from .speech import (
 from .terminal import TerminalContext
 from .transcription import (
     LEVEL_WINDOW,
+    PCM_BYTES_PER_SECOND,
     TranscribingVoiceClient,
     input_level,
     prepare_model,
@@ -107,7 +108,7 @@ class PlaybackQueue:
 
 def remote_voice_in_context(ctx):
     # Mentioned TTS can only use a connection local to the conversation.
-    if ctx.author.id != ctx.bot.user.id:
+    if isinstance(ctx, TerminalContext) or ctx.author.id != ctx.bot.user.id:
         return None
     voice = remote_voice_clients.get(ctx.channel.id)
     if voice is not None and voice.guild is not None and voice.guild.voice_client is voice:
@@ -473,7 +474,9 @@ async def join(ctx: commands.Context, *, target: str = ""):
             voice = await channel.connect(
                 cls=TranscribingVoiceClient, timeout=config.settings.voice_timeout, **options,
             )
-        if guild is not None and guild != ctx.guild:
+        if isinstance(ctx, TerminalContext):
+            ctx.joined_channel = channel
+        elif guild is not None and guild != ctx.guild:
             remote_voice_clients[ctx.channel.id] = voice
         else:
             remote_voice_clients.pop(ctx.channel.id, None)
@@ -1334,13 +1337,17 @@ async def stop(ctx: commands.Context):
         if not voice or not voice.recording:
             await ctx.send("No recording is active here.")
             return
-        directory = voice.recording.directory
-        audio_only = voice.recording.audio_only
+        recording = voice.recording
         finishing = voice.stop_recording()
     await asyncio.shield(finishing)
     logger.debug("Recording finalized (chat=%s)", ctx.channel.id)
-    output = f"WAV tracks: `{directory.name}`" if audio_only else f"Transcript: `{directory.name}/transcript.txt`"
-    await ctx.send(f"Recording finished. {output} under the recordings directory.")
+    name = recording.directory.name
+    output = f"WAV tracks: `{name}`" if recording.audio_only else f"Transcript: `{name}/transcript.txt`"
+    message = f"Recording finished. {output} under the recordings directory."
+    if recording.wav_dropped_bytes:
+        dropped = recording.wav_dropped_bytes / PCM_BYTES_PER_SECOND
+        message += f" The WAV write backlog was full; {dropped:.1f}s of combined speaker audio was not saved to WAV."
+    await ctx.send(message)
 
 
 @bot.command()
@@ -1408,7 +1415,7 @@ def run(token):
         from .terminal import run_terminal
 
         dashboard = LiveConsole(bot, COMMAND_PREFIX) if config.settings.tui else None
-        run_console = dashboard.run_async if dashboard is not None else None
+        run_console = dashboard.run_live if dashboard is not None else None
         try:
             asyncio.run(run_terminal(bot, token, COMMAND_PREFIX, run_console=run_console))
         except KeyboardInterrupt:

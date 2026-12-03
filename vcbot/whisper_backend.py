@@ -576,21 +576,20 @@ class StreamingTranscriber:
             self._vad_tail = None
             return "", audio
 
-        # Use at most 200 ms from the preceding chunk as context. Include it in
-        # the model input only if it hasn't already been transcribed.
-        overlap = 0 if tail is None else min(tail.size, max(0, self._max_samples - audio.size))
-        candidate = np.concatenate((tail[-overlap:], audio)) if overlap else audio
         self._vad_tail = audio[-self._vad_overlap:].copy()
-        speech = get_speech_timestamps(candidate) if np.any(audio) else ()
-        if not any(span["end"] > overlap for span in speech):
+        # Carried speech can keep Silero active into a quiet chunk. Only new
+        # samples decide whether to run Whisper.
+        if not np.any(audio) or not get_speech_timestamps(audio):
             text = self._online.finish()[2]
             self._online.init()
             self._vad_gap = True
             return text, None
         if self._vad_gap:
+            # Give Whisper boundary context once, after a skipped chunk.
+            overlap = 0 if tail is None else min(tail.size, max(0, self._max_samples - audio.size))
             self._online.init(offset=(start - overlap) / self._online.SAMPLING_RATE)
             self._vad_gap = False
-            return "", candidate
+            return "", np.concatenate((tail[-overlap:], audio)) if overlap else audio
         return "", audio
 
     def push(self, asr, audio, *, timings=None):
@@ -625,32 +624,59 @@ class StreamingTranscriber:
     @staticmethod
     def push_batch(asr, inputs, *, timings=None):
         texts = ["" for _ in inputs]
+        errors = {}
         requests = []
         pending = []
         prepared = []
         try:
             for index, (stream, audio) in enumerate(inputs):
-                texts[index] = stream._append(audio)
-                online = stream._online
-                online.asr = asr
-                pending.append(online)
-                request = online.prepare_iteration()
+                try:
+                    texts[index] = stream._append(audio)
+                    online = stream._online
+                    online.asr = asr
+                    pending.append(online)
+                    request = online.prepare_iteration()
+                except Exception as error:
+                    errors[index] = error
+                    continue
                 if request is not None:
                     language = None if stream.language == "auto" else stream.language
                     requests.append((*request, language, False))
                     prepared.append((index, online))
-            started = perf_counter()
-            results = asr.transcribe_batch(requests)
-            inference_time = perf_counter() - started
-            for (index, online), result in zip(prepared, results, strict=True):
+            def infer(start, end):
+                if start == end:
+                    return
                 started = perf_counter()
-                texts[index] += online.commit_iteration(result)[2]
-                if timings is not None:
-                    timings[index].update(whisper=inference_time, confirmation=perf_counter() - started)
+                try:
+                    results = list(zip(
+                        prepared[start:end], asr.transcribe_batch(requests[start:end]), strict=True,
+                    ))
+                except Exception as error:
+                    if end - start == 1:
+                        errors[prepared[start][0]] = error
+                        return
+                else:
+                    inference_time = perf_counter() - started
+                    for (index, online), result in results:
+                        started = perf_counter()
+                        try:
+                            texts[index] += online.commit_iteration(result)[2]
+                        except Exception as error:
+                            errors[index] = error
+                        else:
+                            if timings is not None:
+                                timings[index].update(whisper=inference_time, confirmation=perf_counter() - started)
+                    return
+                # Retry requests only; appending PCM again would corrupt the stream.
+                middle = (start + end) // 2
+                infer(start, middle)
+                infer(middle, end)
+
+            infer(0, len(requests))
         finally:
             for online in pending:
                 online.asr = StreamingTranscriber._unbound
-        return texts
+        return texts, errors
 
     def _append(self, audio):
         # Bound the retained window even when the processor has no agreed segment.

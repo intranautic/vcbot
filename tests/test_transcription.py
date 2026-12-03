@@ -17,6 +17,7 @@ import discord
 import numpy as np
 
 from vcbot import config, transcription as t, whisper_backend
+from vcbot.archive import find_session
 from vcbot.vendor.whisper_streaming.whisper_online import (
     ASRBase,
     FasterWhisperASR,
@@ -33,6 +34,101 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.pool = Mock(max_streams=2, device="cpu")
         self.enterContext(patch.object(t, "get_stream_pool", return_value=self.pool))
         self.channel = SimpleNamespace(id=17, guild=SimpleNamespace(get_member=lambda _: None))
+
+    async def test_cancelled_worker_still_drains_and_closes_recording_files(self):
+        recording = t.Recording(self.channel, "base")
+        pcm = bytes(3840)
+        recording.save_chunk(1, pcm)
+        recording.worker.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await recording.finish()
+        self.assertTrue(recording.transcript.closed)
+        self.assertEqual(self.archive_entry(recording).status, "failed")
+        with wave.open(str(recording.directory / "1.wav"), "rb") as wav:
+            self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+
+    def archive_entry(self, recording):
+        return find_session(recording.directory.parent, recording.directory.name)
+
+    async def test_audio_only_saves_each_speaker_without_transcript_or_inference_worker(self):
+        pcm = b"\x01\x02\x03\x04" * 960
+        with patch.object(t, "get_stream_pool") as pool, patch.object(t, "get_executor") as executor:
+            recording = t.Recording(self.channel, None)
+            recording.save_chunk(1, bytearray(pcm), endpoint=False)
+            recording.save_chunk(2, pcm)
+            recording.excluded.add(3)
+            recording.save_chunk(3, pcm)
+            await recording.finish()
+        pool.assert_not_called()
+        executor.assert_not_called()
+        self.assertIsNone(recording.worker)
+        self.assertFalse(recording.pending)
+        self.assertFalse((recording.directory / "transcript.txt").exists())
+        self.assertFalse((recording.directory / "3.wav").exists())
+        self.assertEqual(recording.wav_only_bytes, 2 * len(pcm))
+        self.assertIn("audio only", recording.diagnostics()[0])
+        for user in (1, 2):
+            with wave.open(str(recording.directory / f"{user}.wav"), "rb") as wav:
+                self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+        session = self.archive_entry(recording)
+        self.assertTrue(session.audio_only)
+        self.assertEqual(session.status, "complete")
+        self.assertIsNone(session.transcript)
+
+    async def test_stalled_writer_bounds_pcm_across_recordings(self):
+        first = t.Recording(self.channel, None)
+        second = t.Recording(self.channel, None)
+        pcm = bytes(3840)
+        release = threading.Event()
+        first.io.submit(release.wait, 5)
+        try:
+            with patch.object(t, "MAX_WAV_BACKLOG_BYTES", len(pcm)):
+                first.save_chunk(1, pcm)
+                second.save_chunk(2, pcm)
+            self.assertEqual(first.wav_backlog_bytes, len(pcm))
+            self.assertEqual(second.wav_dropped_bytes, len(pcm))
+        finally:
+            release.set()
+            await asyncio.gather(first.finish(), second.finish())
+        self.assertEqual(first.wav_backlog_bytes, 0)
+        self.assertEqual(self.archive_entry(first).status, "complete")
+        self.assertEqual(self.archive_entry(second).status, "partial")
+
+    async def test_large_track_rotates_without_losing_samples(self):
+        recording = t.Recording(self.channel, None)
+        pcm = bytes(range(40))
+        with patch.object(t, "MAX_WAV_PART_BYTES", 16):
+            recording.save_chunk(1, pcm[:12])
+            recording.save_chunk(1, pcm[12:])
+            await recording.finish()
+        parts = ("1.wav", "1.part0002.wav", "1.part0003.wav")
+        archived = []
+        for name in parts:
+            with wave.open(str(recording.directory / name), "rb") as wav:
+                archived.append(wav.readframes(wav.getnframes()))
+        self.assertEqual([len(part) for part in archived], [16, 16, 8])
+        self.assertEqual(b"".join(archived), pcm)
+        self.assertEqual(self.archive_entry(recording).status, "complete")
+
+    async def test_archive_distinguishes_active_finalizing_and_complete(self):
+        release = asyncio.Event()
+
+        async def wait_for_release(_):
+            await release.wait()
+
+        with patch.object(t.Recording, "_write_transcripts", side_effect=wait_for_release):
+            recording = t.Recording(self.channel, "base")
+            active_entry = self.archive_entry(recording)
+            self.assertEqual(await t.session_status(active_entry), "active")
+            finish = asyncio.create_task(recording.finish())
+            try:
+                await asyncio.sleep(0)
+                self.assertEqual(await t.session_status(active_entry), "finalizing")
+            finally:
+                release.set()
+                await finish
+        self.assertEqual(self.archive_entry(recording).status, "complete")
+        self.assertEqual(await t.session_status(active_entry), "complete")
 
     async def test_overload_preserves_wav_and_silence_skips_inference(self):
         # Run both bounds independently before yielding to the consumer.
@@ -55,6 +151,22 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(wav.getframerate(), 48000)
                     self.assertEqual(wav.getnchannels(), 2)
                     self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+
+    async def test_vad_skips_model_lease_and_preserves_wav(self):
+        recording = t.Recording(self.channel, "base", vad=True)
+        tone = (3000 * np.sin(np.arange(48000) * 2 * np.pi * 440 / 48000)).astype("<i2")
+        pcm = np.repeat(tone, 2).tobytes()
+        with patch.object(whisper_backend, "get_speech_timestamps", return_value=[]) as detect:
+            recording.save_chunk(1, pcm)
+            await recording.finish()
+        detect.assert_called_once()
+        self.pool.run.assert_not_called()
+        self.assertEqual(recording.vad_skipped_chunks, 1)
+        health = "\n".join(recording.health([], asyncio.get_running_loop().time()))
+        self.assertIn("Recent latency (p95)", health)
+        self.assertIn("VAD chunks skipped before Whisper:** 1", health)
+        with wave.open(str(recording.directory / "1.wav"), "rb") as wav:
+            self.assertEqual(wav.readframes(wav.getnframes()), pcm)
 
     async def test_health_counts_buffered_and_pending_audio_and_reports_wav_errors(self):
         recording = t.Recording(self.channel, "base")
@@ -82,7 +194,10 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                 self.vad = vad
                 self.calls = 0
 
-            def push(self, _model, _audio):
+            def filter_audio(self, audio, *, vad):
+                return "", audio
+
+            def push(self, _model, _audio, *, timings=None):
                 self.calls += 1
                 return ""
 
@@ -141,29 +256,72 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recording.transcript_path.read_text().splitlines(), [
             "User (1): first", "User (2): second",
         ])
+        for stage in ("queue", "model_wait", "whisper", "confirmation", "text_ready"):
+            self.assertEqual(len(recording.latency[stage]), 2, stage)
+        self.assertIsNotNone(recording.first_text_latency)
 
-    async def test_closed_stdout_does_not_stop_transcript_worker(self):
-        recording = t.Recording(self.channel, "base")
-        with patch.object(recording, "_transcribe_chunk", return_value="speech"), \
-                patch("builtins.print", side_effect=BrokenPipeError) as echo, \
-                self.assertLogs(t.log, level="WARNING"):
-            recording.save_chunk(1, bytes(3840))
-            recording.save_chunk(1, bytes(3840))
+    async def test_rocm_batch_failure_preserves_healthy_speaker(self):
+        self.pool.device = whisper_backend.ROCM_DEVICE
+        asr = Mock(sep="")
+        asr.ts_words.side_effect = lambda words: words
+        self.pool.run.side_effect = lambda _name, operation, inputs: operation(asr, inputs)
+
+        def transcribe(requests):
+            if any(len(audio) == 1600 for audio, *_ in requests):
+                raise RuntimeError("speaker inference failed")
+            return [[(0, 0.05, " recovered")]]
+
+        asr.transcribe_batch.side_effect = transcribe
+        samples = (3000 * np.sin(np.arange(9600) * 2 * np.pi * 440 / 48000)).astype("<i2")
+        pcm = np.repeat(samples, 2).tobytes()
+        recording = t.Recording(self.channel, "tiny", vad=False)
+        recording.save_chunk(1, pcm[:len(pcm) // 2])
+        recording.save_chunk(2, pcm)
+        with self.assertLogs(t.log, "ERROR"):
             await asyncio.wait_for(recording.finish(), 5)
-        echo.assert_called_once()
+
+        self.pool.run.assert_called_once()
+        self.assertEqual(
+            [[len(audio) for audio, *_ in call.args[0]] for call in asr.transcribe_batch.call_args_list],
+            [[1600, 3200], [1600], [3200]],
+        )
+        self.assertEqual(recording.transcription_errors, 1)
+        self.assertEqual(recording.transcript_path.read_text().splitlines(), ["User (2): recovered"])
+
+    async def test_blocked_stdout_does_not_stop_transcript_worker(self):
+        recording = t.Recording(self.channel, "base")
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def block_echo(line, **_):
+            if line == "User (1): echo test":
+                loop.call_soon_threadsafe(started.set)
+                release.wait(timeout=5)
+
+        with patch.object(recording, "_transcribe_chunk", return_value="echo test"), \
+                patch("builtins.print", side_effect=block_echo):
+            try:
+                recording.save_chunk(1, bytes(3840))
+                await asyncio.wait_for(started.wait(), 2)
+                recording.save_chunk(1, bytes(3840))
+                await asyncio.wait_for(recording.finish(), 2)
+            finally:
+                release.set()
+                await recording.finish()
         self.assertEqual(recording.transcript_lines, 2)
-        self.assertEqual(recording.transcript_path.read_text(), "User (1): speech\n" * 2)
+        self.assertEqual(recording.transcript_path.read_text(), "User (1): echo test\n" * 2)
 
     async def test_transcript_write_error_reported_after_drain(self):
         recording = t.Recording(self.channel, "base")
         with patch.object(recording, "_transcribe_chunk", return_value="speech"), \
                 patch.object(recording.transcript, "write", side_effect=OSError("disk full")), \
-                patch("builtins.print") as echo, self.assertLogs(t.log, level="ERROR"):
+                patch.object(t, "_queue_transcript_echo") as echo:
             recording.save_chunk(1, bytes(3840))
             recording.save_chunk(1, bytes(3840))
             with self.assertRaisesRegex(OSError, "disk full"):
                 await asyncio.wait_for(recording.finish(), 5)
-        lines = [call.args for call in echo.call_args_list if call.kwargs.get("flush")]
+        lines = [call.args for call in echo.call_args_list]
         self.assertEqual(lines, [("User (1): speech",)] * 2)
         self.assertEqual(recording.transcript_lines, 0)
         self.assertEqual(recording.queued_bytes, 0)
@@ -218,7 +376,12 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         pushes = []
 
         class Stream:
-            def push(self, _model, audio):
+            vad = False
+
+            def filter_audio(self, audio, *, vad):
+                return "", audio
+
+            def push(self, _model, audio, *, timings=None):
                 pushes.append(audio.size)
                 return ""
 
@@ -419,14 +582,14 @@ class WhisperLanguageTests(unittest.TestCase):
         self.assertEqual(asr.seen, ["fr", None])
         self.assertEqual(asr.original_language, "en")
 
-    def test_streaming_transcriber_applies_and_restores_vad(self):
+    def test_streaming_transcriber_disables_pooled_model_vad_and_restores_flag(self):
         class Recorder:
             sep = ""
             original_language = "en"
 
             def __init__(self):
                 self.seen = []
-                self.transcribe_kargs = {}
+                self.transcribe_kargs = {"vad_filter": True}
 
             def transcribe(self, audio, init_prompt=""):
                 self.seen.append(self.transcribe_kargs.get("vad_filter"))
@@ -441,9 +604,27 @@ class WhisperLanguageTests(unittest.TestCase):
         audio = np.zeros(16000, dtype=np.float32)
         asr = Recorder()
         whisper_backend.StreamingTranscriber(vad=True).push(asr, audio)
-        self.assertEqual(asr.seen, [True])
+        self.assertEqual(asr.seen, [False])
         # The pooled model is shared, so the flag must not stay behind.
-        self.assertNotIn("vad_filter", asr.transcribe_kargs)
+        self.assertTrue(asr.transcribe_kargs["vad_filter"])
+
+    def test_streaming_vad_reuses_only_a_short_tail_without_shifting_timestamps(self):
+        stream = whisper_backend.StreamingTranscriber(vad=True)
+        quiet = np.full(16000, 0.001, dtype=np.float32)
+        speech = np.ones(16000, dtype=np.float32)
+        with patch.object(whisper_backend, "get_speech_timestamps", side_effect=[
+            [], [{"start": 0, "end": 16000}], [{"start": 0, "end": 16000}], [],
+        ]) as detect:
+            self.assertEqual(stream.filter_audio(quiet, vad=True), ("", None))
+            _, first = stream.filter_audio(speech, vad=True)
+            self.assertEqual(first.size, 19200)
+            np.testing.assert_array_equal(first[:3200], quiet[-3200:])
+            self.assertAlmostEqual(stream._online.buffer_time_offset, 0.8)
+            _, second = stream.filter_audio(speech, vad=True)
+            self.assertIs(second, speech)
+            self.assertEqual(stream.filter_audio(quiet, vad=True), ("", None))
+        self.assertEqual([call.args[0].size for call in detect.call_args_list], [16000] * 4)
+        self.assertIs(detect.call_args.args[0], quiet)
 
 
 class BackpressureTests(unittest.IsolatedAsyncioTestCase):
@@ -694,6 +875,36 @@ class WhisperBackendTests(unittest.TestCase):
         prompt_ids.assert_called_once_with("prior text", return_tensors="pt")
         prompt_ids.return_value.to.assert_called_once_with("cuda:0")
         self.assertEqual(kwargs["return_timestamps"], "word")
+
+    def test_rocm_catalog_matches_faster_whisper_catalog(self):
+        names = whisper_backend.faster_whisper_models()
+        self.assertEqual(whisper_backend.available_models("cpu"), names)
+        self.assertEqual(whisper_backend.available_models(whisper_backend.ROCM_DEVICE), names)
+
+    def test_rocm_loads_distilled_checkpoints_with_usable_alignment_heads(self):
+        for name, layers, heads in (
+            ("distil-small.en", 4, [[6, 6]]),
+            ("distil-medium.en", 2, None),
+            ("distil-large-v2", 2, None),
+            ("distil-large-v3", 2, [[1, 2]]),
+            ("distil-large-v3.5", 2, [[1, 2]]),
+        ):
+            with self.subTest(model=name):
+                generation = SimpleNamespace()
+                if heads is not None:
+                    generation.alignment_heads = heads
+                model = SimpleNamespace(
+                    generation_config=generation,
+                    config=SimpleNamespace(decoder_layers=layers, decoder_attention_heads=8),
+                )
+                pipeline = Mock(return_value=SimpleNamespace(model=model))
+                with patch.dict(sys.modules, {"transformers": SimpleNamespace(pipeline=pipeline)}):
+                    asr = whisper_backend.whisper_load(name, whisper_backend.ROCM_DEVICE)
+                self.assertEqual(pipeline.call_args.kwargs["model"], f"distil-whisper/{name}")
+                self.assertEqual(pipeline.call_args.kwargs["device"], whisper_backend.TORCH_DEVICE)
+                self.assertEqual(asr.english_only, name.endswith(".en"))
+                expected = heads if name.startswith("distil-large-v3") else [[layers - 1, i] for i in range(8)]
+                self.assertEqual(generation.alignment_heads, expected)
 
     def test_rocm_batches_matching_prompts_and_retries_smaller_after_oom(self):
         asr = object.__new__(whisper_backend.RocmWhisperASR)

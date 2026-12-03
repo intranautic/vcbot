@@ -97,6 +97,7 @@ vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 | --- | --- | --- |
 | `--discord-user-token` | `DISCORD_USER_TOKEN` | Required |
 | `--interactive` | — | Off; open a local command prompt alongside the connected bot |
+| `--tui` | — | Off; open the live Textual dashboard and command console |
 | `--prefix` | `SELFBOT_PREFIX` | `>` |
 | `--reply-delete-after` | `SELFBOT_REPLY_DELETE_AFTER` | 20 seconds |
 | `--voice-timeout` | `SELFBOT_VOICE_TIMEOUT` | 20 seconds |
@@ -115,6 +116,14 @@ vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 | `--debug` / `--no-debug` | `SELFBOT_DEBUG=1` | Off |
 
 ## Commands
+
+Run `vcbot --tui` to open a live dashboard alongside the Discord connection.
+The dashboard defaults to Catppuccin Mocha with pink accents.
+It shows gateway latency, voice connection state, playback and queue status,
+and recording backlog and write health. Command replies and live transcript
+output appear in the local log panel. Type `help` or any bot command with or
+without its prefix; `:ls`, `:cd`, and `:use` work as in the plain console.
+Press Ctrl+Q or enter `:quit` to disconnect and finalize recordings.
 
 Run `vcbot --interactive` in a terminal on Linux, macOS, or Windows to control
 the bot without sending Discord messages. The bot still signs in to Discord for
@@ -147,12 +156,25 @@ to the root.
 ```
 
 Use a channel ID if several channels have the same name. You can also join
-by full path, such as `>join /dms/Alice`. Joining a listed channel selects it
-for follow-up commands like `>record`; browsing alone doesn't change that selection.
+by full path, such as `>join /dms/Alice`. A successful terminal `join` selects
+the destination for follow-up commands like `>record`. Browsing and failed
+joins leave the selection unchanged.
 
 Use `:use <channel ID or Discord channel link>` to select a channel directly.
 `:where` shows the selected command channel and `:use clear` clears it.
 `:quit`, Ctrl+C, or end-of-input closes the bot and saves any still-finalizing recordings.
+
+The terminal and Discord share voice connections. If your current conversation
+has no voice route and exactly one call is connected, commands such as `record`,
+`stop`, and `leave` use that call, regardless of where you joined. If several
+calls are connected, use the destination or the conversation that joined the call.
+Discord `>log` replies stay scoped to the conversation's own voice route.
+
+WAV tracks start as `<speaker_id>.wav` and continue as
+`<speaker_id>.part0002.wav`, and so on, before reaching the WAV format limit.
+If the shared 32 MiB WAV write backlog fills, recording continues and `>stats`
+reports how much audio could not be queued for WAV. Affected sessions are marked
+`partial` in the local archive unless they also encounter a recording failure.
 
 You can also type these commands as regular Discord messages. Chat replies, including help and transcript
 attachments, are visible in the conversation before being deleted after
@@ -164,7 +186,7 @@ other users can invoke `@mention >tts ...`.
 | `>help`, `>ping` | Show command help or gateway latency. |
 | `>list dms` | List direct messages and group DMs with channel IDs you can pass to `:use` in the terminal. |
 | `>list servers` | List the signed-in account's servers with their server IDs. |
-| `>discover [server name or ID]` | List joinable voice channels, their occupancy, and copyable join commands. Defaults to the current server. |
+| `>discover [--sort] [server name or ID]` | List joinable voice channels, their occupancy, and copyable join commands. Defaults to the current server. Use `--sort` to show channels with the most connected users first. |
 | `>join [voice channel or link]` or `>join <server_id> <channel_id>` | Join the current DM/group call or a server voice channel. Links and ID pairs work from outside that server. |
 | `>favorite [add <alias> \| remove <alias>]` | List or manage saved server voice channels. Save the connected channel with `>favorite add standup`, then return with `>join @standup`. |
 | `>vc_active` | Show which voice session this conversation controls, including connection, playback, and recording status. |
@@ -178,13 +200,22 @@ other users can invoke `@mention >tts ...`.
 | `>queue [add <URL or path> \| remove <n> \| move <from> <to> \| clear]` | Show current and pending playback or edit the connection's queue. Pending positions start at 1. |
 | `>models` | List the model names accepted by `>record`, including models that download on first use. |
 | `>record [--language <code\|auto>] [--vad\|--no-vad] [model]` | Start recording and transcribing the active call. The language defaults to the configured `en` and skips per-chunk language detection. VAD defaults to the configured value. |
+| `>record --audio-only` | Save per-speaker WAVs without loading Whisper or creating a transcript. Use this flag by itself. |
 | `>record exclude <user>`, `>record include <user>`, `>record excluded` | Manage or list speaker exclusions for the active recording. Use a user mention, ID, or unambiguous name in the call. |
-| `>stats` | Show recording duration, the age of the oldest unfinished audio, skipped transcription, and WAV/transcript write status. |
+| `>stats` | Show recording duration, backlog, recent p95 latency by stage, time to first text, skipped transcription, and write status. |
 | `>levels` | Show each speaker's last packet and peak decoded level over five seconds while recording. Reports speech detection when VAD is on. |
 | `>vad` | Toggle Silero VAD on or off. Applies to the active recording immediately and becomes the default for later recordings. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
+| `>sessions [list]` or `>sessions show <session ID> [lines]` | Browse saved recordings and read transcripts in the local terminal, even after leaving voice. |
 | `>stop` | Finish writing the recording and transcript without leaving voice. |
 | `>leave` | Disconnect immediately. Any active recording keeps finalizing its transcript in the background; use `>stop` first if you want to wait for it. |
+
+In the terminal, `sessions list --channel <ID> --speaker <ID> --since 2026-12-01`
+filters by voice channel, WAV track owner, and inclusive UTC start date. The
+list defaults to 20 results (`--limit` accepts up to 100). Copy a session ID
+into `sessions show <ID>` to read its last 50 transcript lines. Older
+recordings without a status file appear as `archived`; recordings left open
+after a process exit appear as `interrupted`.
 
 In a server, try `>join General Voice` or pass a channel mention or ID. With
 no argument, `>join` uses the voice channel whose chat you are typing in
@@ -236,15 +267,27 @@ flushes any remaining words. WhisperStreaming uses faster-whisper with
 CTranslate2 on CPU and NVIDIA CUDA, and Transformers with PyTorch on AMD ROCm.
 On ROCm, one model can batch up to four ready speakers from the same call
 when their language and decoder prompt match. Each speaker's audio still runs
-in order; lone speakers are processed as soon as their audio is ready.
+in order; lone speakers are processed as soon as their audio is ready. If a
+batch fails, smaller retries let unaffected speakers continue.
 If `auto` detects a CUDA setup error and ROCm is unavailable, it reports the CUDA
 error. Use `--whisper-backend cpu` to select CPU explicitly.
 
 Use `>record base` for a lighter model, especially on CPU. Model selection
 follows the command argument, then the configured default (`turbo`). The
 first use of a model may download weights from Hugging Face. `>models` lists
-the names for the selected backend; distilled models are only available with
-faster-whisper. `WHISPER_STREAMS` caps the total number of loaded or loading
+the names for the selected backend:
+
+| Family | Model names |
+| --- | --- |
+| Tiny through medium | `tiny`, `tiny.en`, `base`, `base.en`, `small`, `small.en`, `medium`, `medium.en` |
+| Large | `large-v1`, `large-v2`, `large-v3` (alias `large`), `large-v3-turbo` (alias `turbo`) |
+| Distil-Whisper | `distil-small.en`, `distil-medium.en`, `distil-large-v2`, `distil-large-v3`, `distil-large-v3.5` |
+
+All three backends support these names. CPU and CUDA use faster-whisper's
+CTranslate2 weights; ROCm loads the corresponding PyTorch checkpoints.
+Distil-Whisper checkpoints are trained for English speech.
+
+`WHISPER_STREAMS` caps the total number of loaded or loading
 Whisper instances across all calls and model names in the process. The default
 is 2 on CPU, 4 on CUDA, or 1 on ROCm. Set the limit to 1 if RAM or VRAM is
 limited. Idle instances are reused or evicted if another model needs their slot.
@@ -258,13 +301,12 @@ the detection pass from each inference, and `>vc_active` and
 similar) only accept `en` (or `auto`, which still transcribes as English).
 
 Voice activity detection is off by default. Set `--whisper-vad` (or
-`WHISPER_VAD=1`) to run faster-whisper's bundled Silero VAD over each chunk
-and drop non-speech before transcription, which avoids hallucinated lines on
-music, noise, or silence. Pass `>record --vad` or `>record --no-vad` to
-override it for one session. This is the vendored `--vad` option; the
-vendored `--vac` option is not ported because it expects 40 ms chunks and
-downloads a Torch model, while this bot already splits audio per speaker and
-flushes on pauses. VAD state appears in `>vc_active` and `>diagnostics`.
+`WHISPER_VAD=1`) to run Silero on each speaker's new audio. Chunks without
+detected speech skip Whisper. When speech resumes, Whisper gets up to 200 ms
+of preceding context, and the WAV keeps all captured audio. Pass
+`>record --vad` or `>record --no-vad` to override it for one
+session. VAD state appears in `>vc_active` and `>diagnostics`. Use `>stats`
+to compare the buffering, queue, VAD, model wait and inference times.
 
 The transcription worker pool is sized separately, using the logical CPUs
 available to the process (at least 1 and at most 32). On CUDA and ROCm, model
@@ -276,8 +318,8 @@ effective instance limit can therefore be lower than `WHISPER_STREAMS`.
 The budget is an estimate: inference peaks and memory changes in other
 processes can still cause higher usage. It does not apply to CPU recording.
 
-Each session writes `<session>/transcript.txt` under the recordings directory and
-`<user_id>.wav` tracks in the same directory. The WAVs contain captured
+Sessions write `<user_id>.wav` tracks under the recordings directory.
+Sessions with Whisper enabled also write `<session>/transcript.txt`. The WAVs contain captured
 speech chunks at 48 kHz stereo; they omit gaps with no received audio.
 Silence, near-silence, and brief spikes are skipped before Whisper
 inference; captured audio is still saved to the WAV tracks. Processed

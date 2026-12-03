@@ -58,7 +58,7 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_private_voice_is_scoped_to_the_current_conversation(self):
         user = SimpleNamespace(id=1)
         voice = SimpleNamespace(channel=SimpleNamespace(id=10))
-        ctx = SimpleNamespace(author=user, bot=SimpleNamespace(user=user, voice_client=voice),
+        ctx = SimpleNamespace(author=user, bot=SimpleNamespace(user=user, voice_client=voice, voice_clients=[]),
                               guild=None, channel=SimpleNamespace(id=11))
         with patch.object(app, "remote_voice_clients", WeakValueDictionary()):
             self.assertIsNone(app.voice_in_context(ctx))
@@ -80,6 +80,20 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(app.remote_voice_in_context(ctx))
             self.assertNotIn(10, app.remote_voice_clients)
 
+    async def test_shared_voice_requires_owner_and_one_connected_client(self):
+        owner = SimpleNamespace(id=1)
+        voice, other = Mock(), Mock()
+        voice.is_connected.return_value = True
+        other.is_connected.return_value = False
+        bot = SimpleNamespace(user=owner, voice_client=None, voice_clients=[voice, other])
+        ctx = SimpleNamespace(author=owner, bot=bot, guild=None, channel=SimpleNamespace(id=1234))
+        self.assertIs(app.voice_in_context(ctx), voice)
+        other.is_connected.return_value = True
+        self.assertIsNone(app.voice_in_context(ctx))
+        ctx.author = SimpleNamespace(id=2)
+        other.is_connected.return_value = False
+        self.assertIsNone(app.voice_in_context(ctx))
+
 
 class CommandTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -91,7 +105,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             playback_labels=WeakKeyDictionary(), playback_queues=WeakKeyDictionary(), vad_default=False,
         ))
         author = SimpleNamespace(id=1)
-        self.ctx = SimpleNamespace(author=author, bot=SimpleNamespace(user=author, voice_client=None),
+        self.ctx = SimpleNamespace(author=author, bot=SimpleNamespace(user=author, voice_client=None, voice_clients=[]),
                                    channel=SimpleNamespace(id=10), guild=None, send=AsyncMock())
         self.voice = Mock(channel=SimpleNamespace(id=10), guild=None, recording=None, finishing=None)
         self.voice.is_connected.return_value = True
@@ -125,6 +139,32 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("1 connected · `>join 2 10`", message)
         self.assertNotIn("Room 11", message)
         self.assertNotIn("Room 12", message)
+
+    async def test_discover_sort_orders_by_connected_users_and_keeps_ties_in_server_order(self):
+        permissions = SimpleNamespace(view_channel=True, connect=True, move_members=False)
+        channels = [
+            Mock(id=channel_id, members=[object()] * count, user_limit=0,
+                 permissions_for=Mock(return_value=permissions))
+            for channel_id, count in ((10, 0), (11, 3), (12, 1), (13, 3))
+        ]
+        for channel in channels:
+            channel.name = f"Room {channel.id}"
+        guild = SimpleNamespace(id=2, name="Example Server", me=object(), voice_channels=channels)
+        self.ctx.guild = guild
+        self.ctx.bot.guilds = [guild]
+        self.ctx.bot.get_guild = Mock(return_value=guild)
+        for args, expected in (
+            ("", [10, 11, 12, 13]),
+            ("--sort", [11, 13, 12, 10]),
+            ("--sort Example Server", [11, 13, 12, 10]),
+            ("2 --sort", [11, 13, 12, 10]),
+        ):
+            with self.subTest(args=args):
+                await self.invoke_command("discover", server=args)
+                message = self.ctx.send.await_args.args[0]
+                self.assertEqual(
+                    sorted(expected, key=lambda channel_id: message.index(f"`>join 2 {channel_id}`")), expected,
+                )
 
     async def test_favorite_persists_ids_and_join_resolves_renamed_channel(self):
         guild = Mock(id=2, voice_client=self.voice)
@@ -319,6 +359,30 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         prepare.assert_not_called()
         self.assertIn("English-only", self.ctx.send.await_args.args[0])
 
+    async def test_audio_only_record_bypasses_whisper_and_reports_wav_output(self):
+        self.ctx.bot.voice_client = self.voice
+        session = SimpleNamespace(directory=Path("audio-session"), audio_only=True, wav_dropped_bytes=0)
+        self.voice.start_recording.return_value = session
+        with patch.object(app, "prepare_model") as prepare:
+            await self.invoke_command("record", model="--audio-only --vad")
+            self.assertIn("without other options", self.ctx.send.await_args.args[0])
+            self.voice.start_recording.assert_not_called()
+            await self.invoke_command("record", model="--audio-only")
+        prepare.assert_not_called()
+        self.voice.start_recording.assert_called_once_with(None, language=None, vad=False)
+        self.assertIn("Per-speaker WAVs: `audio-session`", self.ctx.send.await_args.args[0])
+
+        self.voice.recording = session
+        with patch.object(app, "transcript_tail") as tail:
+            await self.invoke_command("log", 3)
+        tail.assert_not_called()
+        self.assertIn("has no transcript", self.ctx.send.await_args.args[0])
+        finishing = asyncio.get_running_loop().create_future()
+        finishing.set_result(None)
+        self.voice.stop_recording.return_value = finishing
+        await self.invoke_command("stop")
+        self.assertIn("WAV tracks: `audio-session`", self.ctx.send.await_args.args[0])
+
     async def test_stop_cancels_pending_recording_before_model_finishes(self):
         self.ctx.bot.voice_client = self.voice
         preparing = asyncio.Event()
@@ -343,7 +407,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_stop_reports_saved_transcript_after_finalization(self):
         self.ctx.bot.voice_client = self.voice
-        self.voice.recording = SimpleNamespace(directory=Path("test-session"))
+        self.voice.recording = SimpleNamespace(
+            directory=Path("test-session"), audio_only=False, wav_dropped_bytes=0,
+        )
         finishing = asyncio.get_running_loop().create_future()
         finishing.set_result(None)
         self.voice.stop_recording.return_value = finishing
@@ -353,7 +419,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_vad_updates_current_recording_and_next_default(self):
         self.ctx.bot.voice_client = self.voice
-        self.voice.recording = Mock(vad=False)
+        self.voice.recording = Mock(vad=False, audio_only=False)
         await self.invoke_command("vad")
         self.voice.recording.set_vad.assert_called_once_with(True)
         self.assertTrue(app.vad_default)

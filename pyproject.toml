@@ -39,6 +39,7 @@ dependencies = [
     "soundfile",
     "yt-dlp",
     "prompt-toolkit>=3.0.43,<4",
+    "textual>=8.2,<9",
 ]
 
 [project.optional-dependencies]

@@ -1,7 +1,7 @@
 import struct
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 from nacl.secret import Aead
 
@@ -13,6 +13,7 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.recording = SimpleNamespace(
             rtp_received=0, rtp_decoded=0, rtp_errors=0, pause_seconds=1, chunk_bytes=100,
             excluded=set(), resumed_at={}, save_chunk=Mock(),
+            channel_id=17, started_at=9,
         )
         self.speaker = transcription.Speaker(user_id=42, decoder=Mock())
         self.speaker.decoder.decode.return_value = b"\x01\x02\x03\x04"
@@ -22,6 +23,7 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
             secret_key=bytes(range(32)), _rtp_key=None, _rtp_cipher=None,
             _connection=SimpleNamespace(dave_session=None, dave_protocol_version=0),
             loop=Mock(), _flush=Mock(), _decode=Mock(),
+            channel=SimpleNamespace(id=17),
         )
         self.voice.loop.time.return_value = 10
 
@@ -40,6 +42,42 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         for value in (b"short", bytes([0, 120]) + packet[2:], bytes([0x80, 121]) + packet[2:], packet):
             transcription.TranscribingVoiceClient._receive(self.voice, value)
         self.voice.loop.call_soon_threadsafe.assert_called_once_with(self.voice._decode, self.recording, packet, 10)
+
+    async def test_ready_starts_one_udp_listener_and_idle_packets_are_discarded(self):
+        client = transcription.TranscribingVoiceClient
+        self.voice.recording = None
+        self.voice._clear_speakers = Mock()
+        self.voice._connection.add_socket_listener = Mock()
+        self.voice._receive = Mock()
+        self.voice._receiving = False
+        ws = SimpleNamespace(READY=2)
+        for _ in range(2):
+            await client._voice_event(self.voice, ws, {"op": ws.READY, "d": {}})
+            client._receive(self.voice, self.make_packet(1))
+        self.voice._connection.add_socket_listener.assert_called_once_with(self.voice._receive)
+        self.voice.loop.call_soon_threadsafe.assert_not_called()
+
+    async def test_queued_packet_cannot_cross_recording_or_channel_boundary(self):
+        client = transcription.TranscribingVoiceClient
+        packet = self.make_packet(1)
+        client._decode(self.voice, self.recording, packet, 8.99)
+        self.voice.channel.id = 18
+        self.decode(packet)
+        self.assertEqual(self.recording.rtp_received, 0)
+
+    async def test_own_voice_move_stops_recording_before_discord_updates_the_channel(self):
+        client = transcription.TranscribingVoiceClient
+        voice = object.__new__(client)
+        voice.recording = self.recording
+        call_order = Mock()
+        voice.stop_recording = call_order.stop
+        update = AsyncMock(side_effect=call_order.update)
+        with patch.object(transcription.discord.VoiceClient, "on_voice_state_update", update):
+            await voice.on_voice_state_update({"channel_id": "17"})
+            call_order.stop.assert_not_called()
+            call_order.reset_mock()
+            await voice.on_voice_state_update({"channel_id": "18"})
+        self.assertEqual([call[0] for call in call_order.mock_calls], ["stop", "update"])
 
     async def test_authenticated_packets_decode_once_and_allow_sequence_wrap(self):
         last = self.make_packet(65535)
@@ -84,6 +122,19 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.speaker.decoder.decode.return_value = b"\x01\x02\x03\x04"
         self.decode(self.make_packet(4))
         self.assertEqual(self.recording.rtp_decoded, 2)
+
+    async def test_resumed_speech_preserves_pause_boundary_while_inference_is_busy(self):
+        client = transcription.TranscribingVoiceClient
+        self.voice._flush = lambda speaker, **kwargs: client._flush(self.voice, speaker, **kwargs)
+        self.recording.stream_busy = Mock(return_value=True)
+        self.decode(self.make_packet(1))
+        self.voice.loop.time.return_value = 12
+        self.decode(self.make_packet(2))
+        self.recording.save_chunk.assert_called_once_with(
+            42, bytearray(b"\x01\x02\x03\x04"), endpoint=True, captured_at=10,
+        )
+        self.assertEqual(self.speaker.buffer_started, 12)
+        self.assertEqual(self.speaker.pcm, b"\x01\x02\x03\x04")
 
     async def test_level_window_keeps_quiet_audio_distinct_from_missing_audio(self):
         self.speaker.recent_audio.extend(((3, b"\x00\x80" * 2), (9, b"\x00\x00" * 2)))

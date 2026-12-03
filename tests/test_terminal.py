@@ -2,6 +2,9 @@ import asyncio
 import io
 import unittest
 from contextlib import redirect_stdout
+from dataclasses import replace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from weakref import WeakValueDictionary
@@ -11,6 +14,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from vcbot import main as app, terminal
+from vcbot.archive import AUDIO_ONLY_MARKER, write_status
 
 
 class TerminalTests(unittest.IsolatedAsyncioTestCase):
@@ -21,15 +25,64 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         await self.enterAsyncContext(self.bot)
         self.bot._connection.user = SimpleNamespace(id=1, display_name="Owner", voice=None)
         self.bot._ready.set()
-        for name in ("ping", "join", "vc_active", "log", "list", "discover", "stats", "record"):
+        for name in ("ping", "join", "vc_active", "log", "list", "discover", "stats", "record", "sessions"):
             self.bot.add_command(app.bot.get_command(name).copy())
         self.console = terminal.Terminal(self.bot, ">")
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.send_message = self.enterContext(patch.object(self.bot.http, "send_message", new_callable=AsyncMock))
-        self.enterContext(patch.multiple(app, COMMAND_PREFIX=">", remote_voice_clients=WeakValueDictionary()))
+        self.enterContext(patch.multiple(
+            app, COMMAND_PREFIX=">", remote_voice_clients=WeakValueDictionary(),
+            voice_lock=asyncio.Lock(), preparing_recording={}, last_recorded_channel={},
+        ))
 
     async def asyncTearDown(self):
         self.send_message.assert_not_awaited()
+
+    async def test_archive_lists_filters_and_reads_session_without_a_voice_connection(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(app.config, "settings", replace(app.config.settings, recordings_dir=root)))
+        names = ("20261201T120000Z-17-older", "20261202T120000Z-17-newer", "20261203T120000Z-18-other")
+        for name in names:
+            directory = root / name
+            directory.mkdir()
+            (directory / "transcript.txt").write_text("first line\nlast line\n", encoding="utf-8")
+        (root / names[1] / "42.wav").touch()
+        write_status(root / names[1], "complete")
+        write_status(root / names[2], "active")
+        await self.console.execute("sessions")
+        listing = self.output.getvalue()
+        self.assertLess(listing.index(names[2]), listing.index(names[1]))
+        self.assertLess(listing.index(names[1]), listing.index(names[0]))
+        self.assertIn("other · interrupted", listing)
+        self.assertIn("older · archived", listing)
+        await self.console.execute("sessions list --channel 17 --speaker 42 --since 2026-12-02 --limit 1")
+        self.assertEqual(self.output.getvalue()[len(listing):].splitlines(),
+                         ["Recording sessions (newest first)", f"{names[1]} · complete · channel 17"])
+        await self.console.execute(f"sessions show {names[1]} 1")
+        self.assertTrue(self.output.getvalue().endswith(f"{names[1]} · complete\nlast line\n"))
+        await self.console.execute("sessions show ../private")
+        self.assertTrue(self.output.getvalue().endswith("No recording found for that session ID.\n"))
+
+    async def test_session_archive_does_not_read_or_send_transcripts_to_discord_chat(self):
+        ctx = SimpleNamespace(send=AsyncMock())
+        with patch.object(app, "find_session") as find:
+            await app.sessions.callback(ctx, args="show 20261202T120000Z-17-newer")
+        find.assert_not_called()
+        ctx.send.assert_awaited_once_with("Session archives are available only in the local terminal.")
+
+    async def test_archive_shows_audio_only_session_without_a_transcript(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(app.config, "settings", replace(app.config.settings, recordings_dir=root)))
+        directory = root / "20261202T120000Z-17-audio"
+        directory.mkdir()
+        (directory / AUDIO_ONLY_MARKER).touch()
+        write_status(directory, "complete")
+        with patch.object(app, "transcript_tail") as tail:
+            await self.console.execute("sessions")
+            await self.console.execute(f"sessions show {directory.name}")
+        tail.assert_not_called()
+        self.assertIn(f"{directory.name} · complete · channel 17 · audio only", self.output.getvalue())
+        self.assertIn("Per-speaker WAVs are in the session directory", self.output.getvalue())
 
     async def test_real_help_and_log_commands_write_locally(self):
         await self.console.execute("help")
@@ -72,8 +125,11 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Study Group — `45`", output)
 
     async def test_terminal_join_routes_followup_commands_without_a_chat(self):
-        guild = Mock(id=2, voice_client=None)
-        channel = Mock(spec=discord.VoiceChannel, id=3, guild=guild, jump_url="https://discord.com/channels/2/3")
+        guild = Mock(id=2, voice_client=None, me=self.bot.user)
+        channel = Mock(
+            spec=discord.VoiceChannel, id=3, guild=guild, mention="<#3>",
+            jump_url="https://discord.com/channels/2/3",
+        )
         voice = Mock(guild=guild, channel=channel, recording=None, finishing=None)
         voice.is_playing.return_value = voice.is_paused.return_value = False
         guild.get_channel.return_value = channel
@@ -86,9 +142,75 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.bot, "get_guild", return_value=guild):
             await self.console.execute("join https://discord.com/channels/2/3")
             await self.console.execute("vc_active")
-        self.assertIs(app.remote_voice_clients[0], voice)
+            self.assertIs(self.console.channel, channel)
+            self.bot._connection._add_voice_client(guild.id, voice)
+            self.addCleanup(self.bot._connection._remove_voice_client, guild.id)
+            self.bot._connection._add_voice_client(5, Mock())
+            self.addCleanup(self.bot._connection._remove_voice_client, 5)
+            await self.console.execute(":use clear")
+            await self.console.execute("leave")
+        self.assertNotIn(0, app.remote_voice_clients)
         self.assertIn("Connected to <https://discord.com/channels/2/3>", self.output.getvalue())
-        self.assertIn("Connected · Remote join", self.output.getvalue())
+        self.assertIn("Connected", self.output.getvalue())
+        voice.disconnect.assert_not_called()
+
+    async def test_browser_join_failure_preserves_command_channel(self):
+        previous = Mock(spec=discord.DMChannel, id=10, guild=None)
+        self.console.channel = previous
+        channel = Mock(spec=discord.DMChannel, id=44, guild=None, connect=AsyncMock(side_effect=TimeoutError))
+        with patch.object(self.console.tree, "resolve_join", new=AsyncMock(return_value=channel)):
+            await self.console.execute("join Alice")
+        channel.connect.assert_awaited_once()
+        self.assertIs(self.console.channel, previous)
+
+    async def invoke_discord(self, channel, text):
+        message = SimpleNamespace(
+            id=123, content=text, channel=channel, guild=None, author=self.bot.user,
+            attachments=[], created_at=discord.utils.utcnow(), edited_at=None, _state=self.bot._connection,
+        )
+        with patch.object(app.EphemeralContext, "send", new_callable=AsyncMock) as send:
+            await self.bot.invoke(await self.bot.get_context(message))
+        return send
+
+    async def test_discord_private_join_can_be_recorded_from_terminal(self):
+        channel = Mock(spec=discord.DMChannel, id=44, guild=None)
+        voice = Mock(guild=None, channel=channel, recording=None, finishing=None)
+
+        async def connect(**kwargs):
+            self.bot._connection._add_voice_client(self.bot.user.id, voice)
+            self.addCleanup(self.bot._connection._remove_voice_client, self.bot.user.id)
+            return voice
+
+        channel.connect = AsyncMock(side_effect=connect)
+        await self.invoke_discord(channel, ">join")
+        with patch.object(app, "prepare_model", return_value="cpu"):
+            await self.console.execute(">record base")
+        voice.start_recording.assert_called_once_with("base", language="en", vad=app.vad_default)
+        self.assertIn("Recording audio and transcribing a DM call", self.output.getvalue())
+
+    async def test_terminal_join_can_be_recorded_from_discord_without_routing_transcript(self):
+        guild = Mock(id=2, voice_client=None)
+        channel = Mock(spec=discord.VoiceChannel, id=3, guild=guild, jump_url="https://discord.com/channels/2/3")
+        voice = Mock(guild=guild, channel=channel, recording=None, finishing=None)
+        guild.get_channel.return_value = channel
+
+        async def connect(**kwargs):
+            guild.voice_client = voice
+            self.bot._connection._add_voice_client(guild.id, voice)
+            self.addCleanup(self.bot._connection._remove_voice_client, guild.id)
+            return voice
+
+        channel.connect = AsyncMock(side_effect=connect)
+        dm = Mock(spec=discord.DMChannel, id=44, guild=None)
+        with patch.object(self.bot, "get_guild", return_value=guild):
+            await self.console.execute("join https://discord.com/channels/2/3")
+        with patch.object(app, "prepare_model", return_value="cpu"):
+            reply = await self.invoke_discord(dm, ">record base")
+        voice.start_recording.assert_called_once_with("base", language="en", vad=app.vad_default)
+        self.assertIn(channel.jump_url, reply.await_args.args[0])
+        with patch.object(app, "transcript_tail", return_value=None) as tail:
+            await self.invoke_discord(dm, ">log 10")
+        tail.assert_called_once_with(dm.id, 10, None)
 
     async def test_recording_controls_run_locally_without_a_selected_chat(self):
         guild = Mock()
@@ -97,7 +219,8 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         voice.recording.excluded = {42}
         voice.recording.health.return_value = ["Live recording health"]
         voice.speakers = {}
-        app.remote_voice_clients[0] = voice
+        self.bot._connection._add_voice_client(2, voice)
+        self.addCleanup(self.bot._connection._remove_voice_client, 2)
         await self.console.execute("stats")
         await self.console.execute("record excluded")
         await self.console.execute("record include 42")
@@ -194,7 +317,7 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_shutdown_closes_gateway_and_waits_for_recordings(self):
+    async def test_terminal_runner_closes_gateway(self):
         bot = AsyncMock()
         gateway_started = asyncio.Event()
 
@@ -203,11 +326,21 @@ class TerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.Future()
 
         bot.start.side_effect = start
-        with patch.object(terminal.Terminal, "run", side_effect=gateway_started.wait), \
-             patch.object(terminal, "wait_for_recordings", new_callable=AsyncMock) as drain:
+        with patch.object(terminal.Terminal, "run", side_effect=gateway_started.wait):
             await asyncio.wait_for(terminal.run_terminal(bot, "test-token", ">"), timeout=5)
         bot.start.assert_awaited_once_with("test-token")
         bot.close.assert_awaited_once()
+
+    async def test_shared_bot_close_waits_for_recordings_after_disconnecting(self):
+        bot = app.SelfBot(command_prefix=">", user_bot=True)
+        disconnected = asyncio.Event()
+
+        async def wait_for_recordings():
+            self.assertTrue(disconnected.is_set())
+
+        with patch.object(app.commands.Bot, "close", new_callable=AsyncMock, side_effect=disconnected.set), \
+             patch.object(app, "wait_for_recordings", side_effect=wait_for_recordings) as drain:
+            await bot.close()
         drain.assert_awaited_once()
 
     async def test_login_failure_closes_client_and_surfaces_the_error(self):
