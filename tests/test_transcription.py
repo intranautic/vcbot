@@ -21,6 +21,7 @@ from vcbot.archive import find_session
 from vcbot.exports import (
     read_markers,
     read_segments,
+    read_timeline,
 )
 from vcbot.vendor.whisper_streaming.whisper_online import (
     ASRBase,
@@ -78,6 +79,17 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(session.audio_only)
         self.assertEqual(session.status, "complete")
         self.assertIsNone(session.transcript)
+
+    async def test_timeline_records_capture_offsets_for_archived_audio(self):
+        recording = t.Recording(self.channel, None)
+        recording.save_chunk(1, bytes(3840), captured_at=recording.started_at + 5)
+        await recording.finish()
+        timeline = read_timeline(recording.directory)[1]
+        self.assertEqual(len(timeline), 1)
+        wav, capture, duration = timeline[0]
+        self.assertEqual(wav, 0.0)
+        self.assertAlmostEqual(capture, 5.0, places=2)
+        self.assertAlmostEqual(duration, 3840 / t.PCM_BYTES_PER_SECOND, places=4)
 
     async def test_stalled_writer_bounds_pcm_across_recordings(self):
         first = t.Recording(self.channel, None)
@@ -391,9 +403,10 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
     async def test_coalesced_chunk_is_transcribed_in_one_pass(self):
         self.pool.run.side_effect = lambda _name, operation, audio: operation(None, audio)
         rec = t.Recording(self.channel, "base")
-        samples = (3000 * np.sin(np.arange(48000 * 4) * 2 * np.pi * 440 / 48000)).astype("<i2")
+        total = 2 * rec.chunk_bytes
+        samples = (3000 * np.sin(np.arange(total // 4) * 2 * np.pi * 440 / 48000)).astype("<i2")
         pcm = bytearray(np.repeat(samples, 2).tobytes())
-        self.assertEqual(len(pcm), 2 * rec.chunk_bytes)
+        self.assertEqual(len(pcm), total)
         pushes = []
 
         class Stream:
@@ -413,9 +426,23 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             rec._transcribe_chunk(Stream(), t.SpeechChunk(1, pcm, False))
             # One push for the whole coalesced chunk, and no audio left behind.
             self.assertEqual(len(pushes), 1)
-            self.assertAlmostEqual(pushes[0] / 16000, 4.0, places=2)
+            self.assertAlmostEqual(pushes[0] / 16000, 2 * rec.chunk_bytes / t.PCM_BYTES_PER_SECOND, places=2)
         finally:
             await asyncio.wait_for(rec.finish(), 10)
+
+    async def test_finalizer_chunk_without_timestamp_writes_plain_transcript_line(self):
+        # A stream left open at stop produces a finalizer SpeechChunk with no PCM
+        # and captured_at=None. Its finished text must still be written, without
+        # the timestamped segment path crashing on `None - self.started_at`.
+        recording = t.Recording(self.channel, "base")
+        recording.speaker_streams[7] = SimpleNamespace(vad=False, finish=lambda: "tail")
+        recording._queue_endpoint(7)
+        with patch.object(recording, "_transcribe_chunk", return_value="tail"):
+            await asyncio.wait_for(recording.finish(), 5)
+        self.assertEqual(recording.transcript_lines, 1)
+        self.assertEqual(recording.transcript_path.read_text(), "User (7): tail\n")
+        self.assertEqual(read_segments(recording.directory), [])
+        self.assertEqual(find_session(recording.directory.parent, recording.directory.name).status, "complete")
 
 
 class WhisperOnlineTests(unittest.TestCase):
@@ -833,6 +860,14 @@ class WhisperBackendTests(unittest.TestCase):
         self.assertTrue(kwargs["word_timestamps"])
         self.assertEqual(kwargs["language"], "en")
 
+    def test_rocm_model_configures_miopen_log_level_for_unreadable_installed_db(self):
+        os.environ.pop("MIOPEN_LOG_LEVEL", None)
+        whisper_backend._configure_miopen_user_db()
+        self.assertEqual(os.environ["MIOPEN_LOG_LEVEL"], "3")
+        os.environ["MIOPEN_LOG_LEVEL"] = "1"
+        whisper_backend._configure_miopen_user_db()
+        self.assertEqual(os.environ["MIOPEN_LOG_LEVEL"], "1")
+
     def test_auto_selects_rocm_when_cuda_is_unavailable(self):
         settings = replace(config.Settings(), whisper_backend="auto")
         budget = Mock(device=whisper_backend.ROCM_DEVICE)
@@ -962,6 +997,21 @@ class LoggingTests(unittest.TestCase):
             "Detected language %s with probability %.2f", ("en", 0.99), None,
         )
         self.assertTrue(_SkipWhisperChunkLog().filter(other))
+
+    def test_whisper_generation_deprecation_warning_is_filtered(self):
+        from vcbot.whisper_backend import _SkipWhisperGenerationWarning
+
+        generation = logging.LogRecord(
+            "transformers.generation.utils", logging.WARNING, __file__, 1,
+            "Passing `generation_config` together with generation-related arguments="
+            "({'begin_suppress_tokens', 'suppress_tokens'}) is deprecated", (), None,
+        )
+        self.assertFalse(_SkipWhisperGenerationWarning().filter(generation))
+        unrelated = logging.LogRecord(
+            "transformers.generation.utils", logging.WARNING, __file__, 1,
+            "Some other transformers warning", (), None,
+        )
+        self.assertTrue(_SkipWhisperGenerationWarning().filter(unrelated))
 
 
 if __name__ == "__main__":

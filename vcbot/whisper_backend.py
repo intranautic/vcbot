@@ -39,6 +39,20 @@ class _SkipWhisperChunkLog(logging.Filter):
     def filter(self, record):
         return not record.getMessage().startswith("Processing audio with duration")
 
+
+class _SkipWhisperGenerationWarning(logging.Filter):
+    """Drop Transformers' internal Whisper long-form suppress_tokens deprecation warning."""
+
+    def filter(self, record):
+        message = record.getMessage()
+        return not (
+            message.startswith("Passing `generation_config` together with generation-related arguments=")
+            and "suppress_tokens" in message
+        )
+
+
+_SKIP_WHISPER_GENERATION_WARNING = _SkipWhisperGenerationWarning()
+
 GIB = 1024**3
 # Retain the conservative per-instance admission estimates, in GiB.
 WHISPER_VRAM_GIB = {"tiny": 1, "base": 1, "small": 1, "medium": 2, "large": 3, "turbo": 2}
@@ -182,6 +196,7 @@ def _configure_miopen_user_db():
     if not config_home.is_absolute():
         config_home = Path.home() / ".config"
     os.environ.setdefault("MIOPEN_USER_DB_PATH", str(config_home / "miopen"))
+    os.environ.setdefault("MIOPEN_LOG_LEVEL", "3")
 
 
 def rocm_memory_budget():
@@ -416,6 +431,7 @@ class RocmWhisperASR(ASRBase):
 
     def load_model(self, modelsize=None, cache_dir=None, model_dir=None):
         _configure_miopen_user_db()
+        logging.getLogger("transformers.generation.utils").addFilter(_SKIP_WHISPER_GENERATION_WARNING)
         from transformers import pipeline
 
         checkpoint = {"large-v1": "large", "large": "large-v3", "turbo": "large-v3-turbo"}.get(modelsize, modelsize)
@@ -427,6 +443,9 @@ class RocmWhisperASR(ASRBase):
             dtype="float16",
             model_kwargs={"cache_dir": cache_dir},
         )
+        tokenizer = getattr(asr, "tokenizer", None)
+        if tokenizer is not None:
+            tokenizer.clean_up_tokenization_spaces = False
         if checkpoint in DISTIL_CHECKPOINTS:
             model_config = asr.model.config
             generation = asr.model.generation_config

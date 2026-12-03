@@ -35,8 +35,6 @@ dependencies = [
     "ctranslate2>=4.5,<5",
     "numpy>=1.26",
     "scipy",
-    "librosa",
-    "soundfile",
     "yt-dlp",
     "prompt-toolkit>=3.0.43,<4",
     "textual>=8.2,<9",

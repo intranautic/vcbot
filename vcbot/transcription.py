@@ -27,7 +27,7 @@ from scipy.signal import resample_poly
 
 from . import config
 from .archive import AUDIO_ONLY_MARKER, find_session, write_status
-from .exports import MARKERS_FILE, SEGMENTS_FILE, append_jsonl, write_speakers
+from .exports import MARKERS_FILE, SEGMENTS_FILE, TIMELINE_FILE, JsonlLog, write_speakers
 from .whisper_backend import (
     ROCM_BATCH_SIZE,
     ROCM_DEVICE,
@@ -46,6 +46,7 @@ RTP_RESYNC_SECONDS = 5.0
 # network reordering is decoded in sequence without adding audible latency.
 RTP_JITTER_FRAMES = 4
 RTP_JITTER_SECONDS = 0.08
+GAP_MARKER_PACKETS = 8  # Smaller losses stay in counters and out of the timeline.
 UDP_KEEPALIVE_SECONDS = 5.0
 PAUSE_CHECK_SECONDS = 0.25
 RTP_NONCE_SUFFIX = bytes(20)
@@ -400,6 +401,10 @@ class Recording:
         if self.audio_only:
             (self.directory / AUDIO_ONLY_MARKER).touch(exist_ok=False)
         self.transcript = self.transcript_path.open("x", encoding="utf-8") if self.transcript_path else None
+        self.segments_log = JsonlLog(self.segments_path) if self.segments_path is not None else None
+        self.markers_log = JsonlLog(self.markers_path)
+        self.timeline_log = JsonlLog(self.directory / TIMELINE_FILE)
+        self.pending_writes = set()
         self.io = get_io_executor()
         self.tracks = {}  # Owned by the writer thread only.
         self.pending = deque()
@@ -490,7 +495,7 @@ class Recording:
 
     def _append_marker(self, record):
         try:
-            append_jsonl(self.markers_path, record)
+            self.markers_log.append(record)
         except OSError as error:
             if self.marker_error is None:
                 self.marker_error = error
@@ -571,7 +576,7 @@ class Recording:
             snapshot = bytes(pcm) if archive else None
             queued = not self.audio_only and self._enqueue_audio(user_id, pcm, endpoint, captured_at)
             if snapshot is not None:
-                self.io.submit(self._archive_audio, user_id, snapshot, not queued)
+                self.io.submit(self._archive_audio, user_id, snapshot, not queued, captured_at)
         except BaseException:
             if archive:
                 self._release_wav_backlog(size)
@@ -583,9 +588,19 @@ class Recording:
             self.wav_backlog_bytes -= size
             _wav_backlog_bytes -= size
 
-    def _archive_audio(self, user_id, pcm, wav_only):
+    def _archive_audio(self, user_id, pcm, wav_only, captured_at):
         try:
-            self._write_audio(user_id, pcm, wav_only)
+            offset = self._write_audio(user_id, pcm, wav_only)
+            if offset is not None:
+                try:
+                    self.timeline_log.append({
+                        "speaker": user_id,
+                        "wav": offset / PCM_BYTES_PER_SECOND,
+                        "capture": self.elapsed(captured_at),
+                        "duration": len(pcm) / PCM_BYTES_PER_SECOND,
+                    })
+                except OSError as error:
+                    log.warning("Could not save WAV timeline entry", exc_info=error)
         finally:
             self._release_wav_backlog(len(pcm))
 
@@ -637,7 +652,8 @@ class Recording:
     def _write_audio(self, user_id, pcm, wav_only):
         track = self.tracks.setdefault(user_id, WavTrack())
         if track.failed:
-            return
+            return None
+        offset = (track.part - 1) * MAX_WAV_PART_BYTES + track.size
         try:
             remaining = memoryview(pcm)
             while remaining:
@@ -660,6 +676,8 @@ class Recording:
             track.failed = True
             if self.audio_error is None:
                 self.audio_error = error
+            return None
+        return offset
 
     def _write_line(self, line):
         try:
@@ -675,9 +693,9 @@ class Recording:
 
     def _write_transcript(self, user_id, name, text, start, end):
         self._write_line(f"{name} ({user_id}): {text}")
-        if self.segments_path is not None:
+        if self.segments_log is not None:
             try:
-                append_jsonl(self.segments_path, {
+                self.segments_log.append({
                     "start": start, "end": end, "speaker": user_id, "name": name,
                     "text": text, "source": "live",
                 })
@@ -692,7 +710,31 @@ class Recording:
             except OSError as error:
                 log.warning("Could not save speaker names", exc_info=error)
 
+    def _submit_write(self, operation, *args):
+        """Queue a transcript write without delaying the next inference dispatch."""
+        future = asyncio.get_running_loop().run_in_executor(self.io, operation, *args)
+        self.pending_writes.add(future)
+        future.add_done_callback(self._write_done)
+
+    def _write_done(self, future):
+        self.pending_writes.discard(future)
+        if future.cancelled():
+            return
+        error = future.exception()
+        if error is not None:
+            if self.transcript_error is None:
+                self.transcript_error = error
+            log.error("Transcript write failed", exc_info=error)
+
     def _close_files(self):
+        for record_log in (self.segments_log, self.markers_log, self.timeline_log):
+            if record_log is None:
+                continue
+            try:
+                record_log.close()
+            except OSError as error:
+                if self.transcript_error is None:
+                    self.transcript_error = error
         for track in self.tracks.values():
             if track.writer is None:
                 continue
@@ -739,16 +781,13 @@ class Recording:
                     if chunk is not None and chunk.captured_at is not None:
                         chunk.timings["text_ready"] = now - chunk.captured_at
                     name = self._speaker_name(channel, user_id)
-                    if chunk is not None:
+                    if chunk is not None and chunk.captured_at is not None:
                         start = max(0.0, chunk.captured_at - self.started_at)
                         finish = start + len(chunk.pcm) / PCM_BYTES_PER_SECOND
-                        await loop.run_in_executor(
-                            self.io, self._write_transcript, user_id, name, text, start, finish,
-                        )
+                        self._submit_write(self._write_transcript, user_id, name, text, start, finish)
                     else:
-                        await loop.run_in_executor(
-                            self.io, self._write_line, f"{name} ({user_id}): {text}",
-                        )
+                        # Finalizers have no PCM or timestamp, so they cannot produce a segment.
+                        self._submit_write(self._write_line, f"{name} ({user_id}): {text}")
                 if chunk is not None:
                     self.vad_skipped_chunks += "vad" in chunk.timings and "model_wait" not in chunk.timings
                     for stage, duration in chunk.timings.items():
@@ -807,7 +846,7 @@ class Recording:
             else:
                 self.speaker_streams[user_id] = stream
             batch.append((stream, entry))
-            if entry.queued_at is not None:
+            if entry.queued_at is not None and entry.captured_at is not None:
                 entry.timings.update(
                     buffering=max(0, entry.queued_at - entry.captured_at),
                     queue=asyncio.get_running_loop().time() - entry.queued_at,
@@ -908,11 +947,16 @@ class Recording:
 
     async def _finish(self):
         status = "failed"
-        self.add_marker("recording-end")
+        self.add_marker("recording-stop", "transcription draining")
         try:
             try:
                 if self.worker is not None:
                     await self.worker
+                if self.pending_writes:
+                    # Transcript writes are queued off the dispatch path; drain them
+                    # before closing files so the archive and exports stay complete.
+                    await asyncio.gather(*self.pending_writes, return_exceptions=True)
+                self.add_marker("recording-end")
             finally:
                 # The writer thread drains queued WAV frames and transcript lines before closing.
                 await asyncio.get_running_loop().run_in_executor(self.io, self._close_files)
@@ -920,8 +964,7 @@ class Recording:
                 raise self.audio_error
             if self.transcript_error:
                 raise self.transcript_error
-            if not self.transcription_errors:
-                status = "partial" if self.wav_dropped_bytes else "complete"
+            status = "partial" if self.transcription_errors or self.wav_dropped_bytes else "complete"
         finally:
             try:
                 await asyncio.get_running_loop().run_in_executor(self.io, write_status, self.directory, status)
@@ -1090,8 +1133,16 @@ class TranscribingVoiceClient(discord.VoiceClient):
         """Decode immediately when in order, otherwise hold briefly for reordering."""
         last = speaker.sequence
         if last is None or received_at - speaker.last_audio >= RTP_RESYNC_SECONDS:
-            # A new talk spurt resets ordering; discard anything left over from
-            # the previous one instead of joining unrelated packets.
+            # A new talk spurt resets ordering. Frames still held from the old
+            # spurt can no longer be placed; account for them instead of
+            # silently dropping the jitter buffer.
+            if speaker.jitter:
+                held = len(speaker.jitter)
+                recording.rtp_lost += held
+                if held >= GAP_MARKER_PACKETS:
+                    recording.add_marker(
+                        "gap", f"{held} packet(s) missing", at=received_at, user_id=speaker.user_id,
+                    )
             self._reset_jitter(speaker)
             speaker.highest_sequence = sequence
             self._decode_frame(recording, speaker, sequence, timestamp, opus, received_at)
@@ -1136,10 +1187,11 @@ class TranscribingVoiceClient(discord.VoiceClient):
             gap = (sequence - speaker.sequence - 1) % 65536
             if gap:
                 recording.rtp_lost += gap
-                recording.add_marker(
-                    "gap", f"{gap} packet(s) missing", at=speaker.jitter[sequence][2],
-                    user_id=speaker.user_id,
-                )
+                if gap >= GAP_MARKER_PACKETS:
+                    recording.add_marker(
+                        "gap", f"{gap} packet(s) missing", at=speaker.jitter[sequence][2],
+                        user_id=speaker.user_id,
+                    )
             self._decode_frame(recording, speaker, sequence, *speaker.jitter.pop(sequence))
 
     def _release_jitter(self, speaker):

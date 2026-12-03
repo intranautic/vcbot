@@ -13,6 +13,7 @@ from vcbot.exports import (
     export_text,
     group_words,
     iter_audio_blocks,
+    iter_capture_blocks,
     parse_offset,
     parse_retranscribe,
     read_markers,
@@ -72,6 +73,51 @@ class ExportTests(unittest.TestCase):
     def test_invalid_export_format_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "srt, vtt, or json"):
             export_text(self.directory, "txt")
+
+    def test_malformed_segments_are_skipped_and_empty_exports_are_rejected(self):
+        (self.directory / "segments.jsonl").write_text(
+            '{"start": null, "end": 2.0, "text": "broken"}\n'
+            '{"start": "soon", "end": 3.0, "text": "also broken"}\n',
+            encoding="utf-8",
+        )
+        _name, payload = export_text(self.directory, "json")
+        self.assertEqual(json.loads(payload)["segments"], [])
+        empty = self.root / "empty"
+        empty.mkdir()
+        with self.assertRaises(ValueError):
+            export_text(empty, "srt")
+
+    def test_gap_markers_stay_out_of_subtitles(self):
+        (self.directory / "markers.jsonl").write_text(
+            json.dumps({"time": 2.0, "kind": "gap", "label": "9 packet(s) missing"}) + "\n",
+            encoding="utf-8",
+        )
+        _name, srt = export_text(self.directory, "srt")
+        self.assertNotIn("packet(s) missing", srt)
+        _name, payload = export_text(self.directory, "json")
+        self.assertEqual(json.loads(payload)["markers"][0]["kind"], "gap")
+
+    def test_iter_audio_blocks_seeks_to_requested_range(self):
+        write_wav(self.directory / "9.wav", 10.0)
+        blocks = list(iter_audio_blocks(self.directory, 9, start=8.0, block_seconds=30.0))
+        self.assertEqual(len(blocks), 1)
+        self.assertAlmostEqual(blocks[0][0], 8.0, places=2)
+        self.assertLessEqual(sum(len(audio) for _, audio in blocks) / 16000, 2.1)
+
+    def test_retranscribe_failure_leaves_no_variant(self):
+        write_wav(self.directory / "7.wav", 1.0)
+        session = SimpleNamespace(directory=self.directory)
+        with patch("vcbot.transcription.get_stream_pool") as pool:
+            pool.return_value.run.side_effect = RuntimeError("model exploded")
+            with self.assertRaises(RuntimeError):
+                retranscribe_session(session, model="base")
+        variants = self.directory / "retranscriptions"
+        self.assertFalse(variants.exists() and any(variants.iterdir()))
+
+    def test_parse_offset_rejects_invalid_clock_values(self):
+        for value in ("1:99", "99:99", "1:60:00"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse_offset(value)
 
     def test_group_words_breaks_on_punctuation_and_gaps(self):
         groups = group_words([
@@ -136,6 +182,40 @@ class ExportTests(unittest.TestCase):
             retranscribe_session(session, model="base", speaker=99)
         with self.assertRaisesRegex(ValueError, "no speaker WAV"):
             retranscribe_session(session, model="base")
+
+    def test_iter_capture_blocks_maps_capture_time_to_wav_time(self):
+        write_wav(self.directory / "3.wav", 1.0, channels=1)
+        (self.directory / "timeline.jsonl").write_text(
+            json.dumps({"speaker": 3, "wav": 0.0, "capture": 10.0, "duration": 1.0}) + "\n",
+            encoding="utf-8",
+        )
+        blocks = list(iter_capture_blocks(self.directory, 3, 10.25, 10.75))
+        self.assertEqual(len(blocks), 1)
+        offset, audio = blocks[0]
+        self.assertAlmostEqual(offset, 10.25, places=2)
+        self.assertGreater(len(audio) / 16000, 0.4)
+        self.assertLess(len(audio) / 16000, 0.6)
+
+    def test_retranscribe_offsets_words_to_capture_time(self):
+        write_wav(self.directory / "3.wav", 1.0, channels=1)
+        (self.directory / "timeline.jsonl").write_text(
+            json.dumps({"speaker": 3, "wav": 0.0, "capture": 10.0, "duration": 1.0}) + "\n",
+            encoding="utf-8",
+        )
+        write_speakers(self.directory, {3: "Ada"})
+        word = SimpleNamespace(start=0.1, end=0.4, word=" hello")
+        asr = SimpleNamespace(original_language="en", transcribe=lambda audio: [
+            SimpleNamespace(words=[word]),
+        ])
+        pool = SimpleNamespace(run=lambda model, operation, *args, **kwargs: operation(asr, *args, **kwargs))
+        with patch("vcbot.transcription.get_stream_pool", return_value=pool), \
+                patch("vcbot.exports.get_speech_timestamps", return_value=[{"start": 0, "end": 1}]):
+            result = retranscribe_session(
+                SimpleNamespace(directory=self.directory), model="base", language="en", speaker=3,
+                start=10.0, end=10.5,
+            )
+        segment = json.loads((result.directory / "segments.jsonl").read_text())
+        self.assertAlmostEqual(segment["start"], 10.1, places=2)
 
     def test_parse_retranscribe_defaults_and_range(self):
         options = parse_retranscribe(

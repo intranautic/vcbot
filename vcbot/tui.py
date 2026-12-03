@@ -1,11 +1,11 @@
 """Live Textual dashboard for the connected selfbot."""
 
 import asyncio
+import io
 import logging
 import sys
 from dataclasses import replace
 
-import numpy as np
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
@@ -13,6 +13,7 @@ from textual.theme import BUILTIN_THEMES
 from textual.widgets import Footer, Input, RichLog, Static
 
 from .terminal import NO_CHANNEL, Terminal, clean_output
+from .transcription import input_level
 
 
 class TerminalLogHandler(logging.Handler):
@@ -25,6 +26,10 @@ class TerminalLogHandler(logging.Handler):
             self.handleError(record)
 
 
+def _unsupported_fileno():
+    raise io.UnsupportedOperation("fileno")
+
+
 class OutputLog(RichLog):
     def __init__(self):
         super().__init__(id="output", max_lines=1000, wrap=True)
@@ -32,6 +37,13 @@ class OutputLog(RichLog):
 
     def on_mount(self):
         self.begin_capture_print()
+        for stream in (sys.stdout, sys.stderr):
+            try:
+                fd = stream.fileno()
+            except Exception:
+                continue
+            if fd < 0:
+                stream.fileno = _unsupported_fileno
 
     def on_print(self, event: events.Print):
         lines = (self.pending[event.stderr] + event.text).split("\n")
@@ -214,7 +226,7 @@ class LiveConsole(App):
                 health = recording.health(voice.speakers.values(), asyncio.get_running_loop().time())
                 lines.extend(line.replace("**", "").replace("`", "") for line in health)
                 try:
-                    packets_by_user = recording.level_snapshot(asyncio.get_running_loop().time())
+                    packets_by_user = voice.level_snapshot(asyncio.get_running_loop().time())
                 except (AttributeError, TypeError):
                     packets_by_user = {}
                 if isinstance(packets_by_user, dict) and packets_by_user:
@@ -224,8 +236,7 @@ class LiveConsole(App):
                             pcm = b"".join(packet[1] for packet in packets)
                             if len(pcm) < 2:
                                 continue
-                            samples = np.frombuffer(pcm, dtype="<i2")
-                            level = min(1.0, float(np.max(np.abs(samples))) / 32768)
+                            level = input_level([pcm], None)[0]
                         except (TypeError, ValueError):
                             continue
                         bar = "█" * max(1, round(level * 20)) if level else "·"

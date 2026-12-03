@@ -9,7 +9,7 @@ from pathlib import Path
 
 from . import __version__
 
-DEFAULT_VOICE = "en-us+whisper"
+DEFAULT_VOICE = "en-us"
 VOICE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\+[A-Za-z0-9_-]+)?")
 WHISPER_LANGUAGES = {
     "af": "afrikaans",
@@ -166,7 +166,7 @@ class Settings:
     whisper_streams: int | None = None
     whisper_workers: int | None = None
     whisper_vram_percent: int = 75
-    whisper_chunk_seconds: int = 2
+    whisper_chunk_seconds: int = 5
     whisper_pause_seconds: float = 1
     debug: bool = False
 

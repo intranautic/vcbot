@@ -1,4 +1,6 @@
 import asyncio
+import io
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -147,13 +149,13 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
         voice.is_paused.return_value = False
         voice.finishing = None
         voice.speakers = {7: object()}
+        voice.level_snapshot.return_value = {7: [(0.0, b"\x00\x40")]}
         recording = Mock()
         recording.audio_only = False
         recording.model_name = "base"
         recording.language = "en"
         recording.streams.device = "cpu"
         recording.health.return_value = []
-        recording.level_snapshot.return_value = {7: [(0.0, b"\x00\x40")]}
         recording._speaker_name.return_value = "Alice"
         voice.recording = recording
         bot = Mock(voice_clients=[voice], latency=0.01)
@@ -167,6 +169,10 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Alice (7)", levels)
                 self.assertIn("50%", levels)
                 self.assertIn("█", levels)
+                voice.level_snapshot.return_value = {7: [(0.0, b"\x00\x80")]}
+                await dashboard.refresh_status()
+                levels = str(dashboard.query_one("#levels", Static).content)
+                self.assertIn("100%", levels)
 
     async def test_queue_shortcuts_route_through_existing_commands(self):
         voice = Mock()
@@ -197,3 +203,19 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 await dashboard.action_clear_queue()
                 await dashboard.command_task
                 execute.assert_awaited_with("queue clear")
+
+    def test_output_log_makes_captured_streams_reject_fileno(self):
+        # Textual's print capture gives sys.stdout/sys.stderr a fileno() that
+        # returns -1. multiprocessing.resource_tracker then passes that -1 into
+        # fork_exec, which fails and surfaces as the AutoModelForCTC traceback
+        # during Whisper model loading. on_mount must replace it with one that
+        # raises io.UnsupportedOperation instead.
+        capture = Mock(fileno=Mock(return_value=-1))
+        widget = OutputLog()
+        widget.app = Mock()
+        with patch("sys.stdout", capture), patch("sys.stderr", capture):
+            widget.on_mount()
+            with self.assertRaises(io.UnsupportedOperation):
+                sys.stdout.fileno()
+            with self.assertRaises(io.UnsupportedOperation):
+                sys.stderr.fileno()

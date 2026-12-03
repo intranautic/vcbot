@@ -68,8 +68,8 @@ can use a GPU. This check does not download models or require a voice connection
 ROCm Whisper uses `$XDG_CONFIG_HOME/miopen` for MIOpen's per-user tuning data
 when `XDG_CONFIG_HOME` is an absolute path, or `~/.config/miopen` otherwise.
 Set `MIOPEN_USER_DB_PATH` before launching the bot to use a different directory.
-MIOpen still checks its installed tuning database separately, so it may warn
-about an unreadable `.HIP.fdb.txt` under `/opt/rocm` even with a user database.
+`MIOPEN_LOG_LEVEL` defaults to `3` (errors only) so MIOpen does not warn when an
+installed `.HIP.fdb.txt` under `/opt/rocm` is absent for your GPU.
 
 On Linux x86-64, you can also extract the `vcbot-<version>-rocm-linux-x86_64.zip`
 from a GitHub release and run `sh install-rocm.sh` in the extracted directory.

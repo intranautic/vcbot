@@ -33,6 +33,7 @@ from .exports import (
     parse_retranscribe,
     read_markers,
     retranscribe_session,
+    validate_retranscription,
 )
 from .speech import (
     VOICE_PATTERN,
@@ -55,7 +56,12 @@ from .transcription import (
     transcript_tail,
     wait_for_recordings,
 )
-from .whisper_backend import WhisperBackendError, _SkipWhisperChunkLog, gpu_status
+from .whisper_backend import (
+    _SKIP_WHISPER_GENERATION_WARNING,
+    WhisperBackendError,
+    _SkipWhisperChunkLog,
+    gpu_status,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +80,8 @@ def command_prefix(client, message):
 class EphemeralContext(commands.Context):
     async def send(self, content=None, **kwargs):
         kwargs.setdefault("delete_after", config.settings.reply_delete_after)
+        # Command output may echo user-provided labels; never resolve mentions.
+        kwargs.setdefault("allowed_mentions", discord.AllowedMentions.none())
         return await super().send(content, **kwargs)
 
 
@@ -1240,6 +1248,11 @@ async def record(ctx: commands.Context, *, model: str = None):
             if preparing_recording[voice]:
                 await ctx.send(str(error))
             return
+        except Exception:
+            logger.exception("Could not prepare Whisper model %s", model_name)
+            if preparing_recording[voice]:
+                await ctx.send(f"Could not load `{model_name}`. Check the bot log for details.")
+            return
         async with lock:
             if not preparing_recording[voice]:
                 return
@@ -1250,6 +1263,13 @@ async def record(ctx: commands.Context, *, model: str = None):
                 session = voice.start_recording(model_name, language=language, vad=vad)
             except RecordingUnavailable as error:
                 await ctx.send(str(error))
+                return
+            except Exception:
+                logger.exception("Could not start recording in %s", voice.channel)
+                await ctx.send(
+                    "Could not start recording. Check free disk space and the recordings directory, "
+                    "then look at the bot log."
+                )
                 return
             if conversation_voice(ctx) is voice:
                 last_recorded_channel[ctx.channel.id] = voice.channel.id
@@ -1449,6 +1469,15 @@ async def retranscribe(ctx: commands.Context, *, args: str = ""):
     if options["model"].endswith(".en"):
         options["language"] = "en"
     try:
+        # Validate the archive and range before loading or reserving a model.
+        await asyncio.to_thread(
+            validate_retranscription, session, speaker=options["speaker"],
+            start=options["start"], end=options["end"],
+        )
+    except (OSError, ValueError) as error:
+        await ctx.send(str(error))
+        return
+    try:
         await asyncio.to_thread(prepare_model, options["model"])
     except (ValueError, WhisperBackendError) as error:
         await ctx.send(str(error))
@@ -1609,6 +1638,7 @@ def run(token):
     else:
         logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
     logging.getLogger("faster_whisper").addFilter(_SkipWhisperChunkLog())
+    logging.getLogger("transformers.generation.utils").addFilter(_SKIP_WHISPER_GENERATION_WARNING)
     # terrible hack.. im sick of it though
     logging.getLogger("faster_whisper").disabled=True
     if config.settings.debug:

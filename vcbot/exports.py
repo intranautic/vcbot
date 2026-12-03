@@ -4,6 +4,9 @@ import argparse
 import json
 import math
 import re
+import shutil
+import tempfile
+import threading
 import wave
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -16,6 +19,7 @@ from scipy.signal import resample_poly
 SEGMENTS_FILE = "segments.jsonl"
 MARKERS_FILE = "markers.jsonl"
 SPEAKERS_FILE = "speakers.json"
+TIMELINE_FILE = "timeline.jsonl"
 RETRANSCRIPTIONS = "retranscriptions"
 EXPORT_FORMATS = ("srt", "vtt", "json")
 WAV_RATE = 48000
@@ -29,6 +33,30 @@ def append_jsonl(path, record):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as file:
         file.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+class JsonlLog:
+    """Append-only JSON Lines file with a persistent, flushed handle."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self._file = None
+        self._lock = threading.Lock()
+
+    def append(self, record):
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        with self._lock:
+            if self._file is None:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self._file = self.path.open("a", encoding="utf-8")
+            self._file.write(line)
+            self._file.flush()
+
+    def close(self):
+        with self._lock:
+            if self._file is not None:
+                self._file.close()
+                self._file = None
 
 
 def _read_jsonl(path):
@@ -57,6 +85,49 @@ def read_segments(directory):
 
 def read_markers(directory):
     return _read_jsonl(Path(directory) / MARKERS_FILE)
+
+
+def _safe_int(value, default=None):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def read_timeline(directory):
+    """Return ``speaker -> [(wav_seconds, capture_seconds, duration)]``."""
+    timeline = {}
+    for record in _read_jsonl(Path(directory) / TIMELINE_FILE):
+        speaker = _safe_int(record.get("speaker"))
+        wav = _safe_float(record.get("wav"))
+        capture = _safe_float(record.get("capture"))
+        duration = _safe_float(record.get("duration"), 0.0)
+        if speaker is None or wav is None or capture is None or duration is None or duration <= 0:
+            continue
+        timeline.setdefault(speaker, []).append((wav, capture, duration))
+    for entries in timeline.values():
+        entries.sort()
+    return timeline
+
+
+def capture_intervals(timeline, start, end):
+    """Map a capture-time range onto contiguous WAV byte-time intervals."""
+    for wav, capture, duration in timeline:
+        finish = capture + duration
+        low = max(start, capture)
+        high = finish if end is None else min(end, finish)
+        if high > low:
+            yield low, wav + (low - capture), wav + (high - capture)
+
+
+def capture_duration(directory, speakers):
+    timeline = read_timeline(directory)
+    durations = []
+    for speaker in speakers:
+        entries = timeline.get(speaker)
+        if entries:
+            durations.extend(capture + duration for _, capture, duration in entries)
+    return max(durations, default=0.0)
 
 
 def read_speakers(directory):
@@ -103,6 +174,13 @@ def _cue_text(text):
     return " ".join(str(text).split())
 
 
+def _safe_float(value, default=None):
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def _marker_text(marker):
     kind = str(marker.get("kind") or "marker")
     label = _cue_text(marker.get("label") or "")
@@ -127,6 +205,9 @@ def _normalise_cues(segments, markers):
         speaker = _cue_text(segment.get("name") or segment.get("speaker") or "")
         cues.append((start, max(end, start + 0.2), f"{speaker}: {text}" if speaker else text))
     for marker in markers:
+        if str(marker.get("kind") or "") == "gap":
+            # Packet gaps are diagnostics; keep them in JSON/timeline but out of subtitles.
+            continue
         try:
             when = max(0.0, float(marker["time"]))
         except (KeyError, TypeError, ValueError):
@@ -147,19 +228,28 @@ def export_text(directory, fmt="srt", *, session_id=None):
     segments = read_segments(directory)
     markers = read_markers(directory)
     cues = _normalise_cues(segments, markers)
+    if not cues:
+        raise ValueError(
+            "This session has no timestamped transcript to export. Record with Whisper first, "
+            "or retranscribe it to create one."
+        )
     if fmt == "json":
+        clean_segments = []
+        for segment in segments:
+            start = _safe_float(segment.get("start"))
+            if start is None:
+                continue
+            end = _safe_float(segment.get("end"), start)
+            clean_segments.append({
+                "start": max(0.0, start),
+                "end": max(0.0, end),
+                "speaker": segment.get("speaker"),
+                "name": segment.get("name"),
+                "text": segment.get("text", ""),
+            })
         payload = {
             "session": session_id or directory.name,
-            "segments": [
-                {
-                    "start": max(0.0, float(segment.get("start", 0.0))),
-                    "end": max(0.0, float(segment.get("end", segment.get("start", 0.0)))),
-                    "speaker": segment.get("speaker"),
-                    "name": segment.get("name"),
-                    "text": segment.get("text", ""),
-                }
-                for segment in segments
-            ],
+            "segments": clean_segments,
             "markers": markers,
         }
         return "transcript.json", json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
@@ -232,6 +322,9 @@ def parse_offset(value):
     parts = text.split(":")
     if len(parts) > 1 and any(len(part.split(".")[0]) > 2 for part in parts[1:]):
         raise ValueError(f"invalid time offset: {value}")
+    # Minutes and seconds must be valid clock fields; a bare number is seconds.
+    if len(parts) > 1 and any(float(part) >= 60 for part in parts[1:]):
+        raise ValueError(f"invalid time offset: {value}")
     seconds = 0.0
     for part in parts:
         seconds = seconds * 60 + float(part)
@@ -285,8 +378,15 @@ def iter_audio_blocks(directory, speaker, start=0.0, end=None, *, block_seconds=
     buffered = 0
     block_start = None
     position = 0
+    finished = False
     for path in paths:
         with wave.open(str(path), "rb") as wav:
+            if first > position:
+                # Seek directly to the requested range instead of reading and
+                # discarding every earlier frame.
+                skip = min(first - position, wav.getnframes())
+                wav.setpos(skip)
+                position += skip
             while True:
                 data = wav.readframes(block_frames)
                 if not data:
@@ -303,6 +403,7 @@ def iter_audio_blocks(directory, speaker, start=0.0, end=None, *, block_seconds=
                     buffered += hi - lo
                 position += count
                 if last is not None and position >= last:
+                    finished = True
                     break
                 if buffered >= block_frames:
                     samples = np.frombuffer(b"".join(buffers), dtype="<i2")
@@ -317,6 +418,8 @@ def iter_audio_blocks(directory, speaker, start=0.0, end=None, *, block_seconds=
                     buffers = []
                     buffered = 0
                     block_start = None
+        if finished:
+            break
     if buffered:
         samples = np.frombuffer(b"".join(buffers), dtype="<i2")
         if channels == 2:
@@ -327,6 +430,20 @@ def iter_audio_blocks(directory, speaker, start=0.0, end=None, *, block_seconds=
         factor = math.gcd(WHISPER_RATE, rate)
         audio = resample_poly(mono, WHISPER_RATE // factor, rate // factor)
         yield block_start / rate, audio.astype(np.float32)
+
+
+def iter_capture_blocks(directory, speaker, start=0.0, end=None, *, block_seconds=RETRANSCRIPTION_BLOCK_SECONDS):
+    """Yield ``(capture_seconds, mono16k)`` blocks for a capture-time range."""
+    timeline = read_timeline(directory).get(speaker)
+    if not timeline:
+        # Legacy sessions predate timeline.jsonl; WAV time is the only clock.
+        yield from iter_audio_blocks(directory, speaker, start, end, block_seconds=block_seconds)
+        return
+    for capture, wav_low, wav_high in capture_intervals(timeline, start, end):
+        for wav_offset, audio in iter_audio_blocks(
+            directory, speaker, wav_low, wav_high, block_seconds=block_seconds,
+        ):
+            yield capture + (wav_offset - wav_low), audio
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,7 +476,7 @@ def _transcribe_speakers(asr, directory, speakers, names, language, start, end):
     try:
         for speaker in speakers:
             words = []
-            for offset, audio in iter_audio_blocks(directory, speaker, start, end):
+            for offset, audio in iter_capture_blocks(directory, speaker, start, end):
                 if not np.any(audio) or not get_speech_timestamps(audio):
                     continue
                 for begin, finish, text in _result_words(asr.transcribe(audio)):
@@ -372,10 +489,9 @@ def _transcribe_speakers(asr, directory, speakers, names, language, start, end):
     return collected
 
 
-def retranscribe_session(session, *, model, language="auto", speaker=None, start=0.0, end=None):
-    """Transcribe archived speaker WAVs into a timestamped variant directory."""
+def validate_retranscription(session, *, speaker=None, start=0.0, end=None):
+    """Validate an archived session and return ``(speakers, duration, end)``."""
     directory = Path(session.directory)
-    names = read_speakers(directory)
     available = list_speakers(directory)
     if speaker is not None and speaker not in available:
         raise ValueError(f"No WAV track found for speaker `{speaker}` in this session.")
@@ -386,11 +502,25 @@ def retranscribe_session(session, *, model, language="auto", speaker=None, start
         raise ValueError("--from cannot be negative.")
     if end is not None and end <= start:
         raise ValueError("--to must be later than --from.")
-    duration = max(audio_duration(directory, user_id) for user_id in speakers)
+    timeline = read_timeline(directory)
+    if any(timeline.get(user_id) for user_id in speakers):
+        duration = capture_duration(directory, speakers)
+    else:
+        duration = max(audio_duration(directory, user_id) for user_id in speakers)
     if start >= duration:
         raise ValueError(f"--from is past the end of this session ({format_timestamp(duration)}).")
     if end is not None and end > duration:
         end = duration
+    return speakers, duration, end
+
+
+def retranscribe_session(session, *, model, language="auto", speaker=None, start=0.0, end=None):
+    """Transcribe archived speaker WAVs into a timestamped variant directory."""
+    directory = Path(session.directory)
+    names = read_speakers(directory)
+    speakers, duration, end = validate_retranscription(
+        session, speaker=speaker, start=start, end=end,
+    )
 
     from .transcription import get_stream_pool  # Loaded after this module during import.
 
@@ -400,50 +530,56 @@ def retranscribe_session(session, *, model, language="auto", speaker=None, start
     tag = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_tag).strip("-")[:120]
     root = directory / RETRANSCRIPTIONS
     root.mkdir(parents=True, exist_ok=True)
-    variant = root / tag
-    suffix = 2
-    while variant.exists():
-        variant = root / f"{tag}-{suffix}"
-        suffix += 1
-    variant.mkdir()
+    # Build in a hidden temporary directory and rename only after a complete
+    # run, so a failed transcription cannot leave a half-written variant.
+    work = Path(tempfile.mkdtemp(prefix=f".{tag}-", dir=root))
+    try:
+        request = {
+            "model": model,
+            "language": language,
+            "speaker": speaker,
+            "from": start,
+            "to": end,
+            "created": datetime.now(UTC).isoformat(),
+        }
+        (work / "request.json").write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
+        write_speakers(work, names)
+        markers = read_markers(directory)
+        markers.append({"time": start, "kind": "retranscription", "label": f"{model} · {language}"})
+        with (work / MARKERS_FILE).open("w", encoding="utf-8") as file:
+            for marker in markers:
+                file.write(json.dumps(marker, ensure_ascii=False) + "\n")
 
-    request = {
-        "model": model,
-        "language": language,
-        "speaker": speaker,
-        "from": start,
-        "to": end,
-        "created": datetime.now(UTC).isoformat(),
-    }
-    (variant / "request.json").write_text(json.dumps(request, indent=2) + "\n", encoding="utf-8")
-    write_speakers(variant, names)
-    markers = read_markers(directory)
-    markers.append({"time": start, "kind": "retranscription", "label": f"{model} · {language}"})
-    with (variant / MARKERS_FILE).open("w", encoding="utf-8") as file:
-        for marker in markers:
-            file.write(json.dumps(marker, ensure_ascii=False) + "\n")
-
-    collected = get_stream_pool().run(
-        model, _transcribe_speakers, directory, speakers, names, language, start, end,
-    )
-    segments = 0
-    lines = []
-    with (variant / SEGMENTS_FILE).open("w", encoding="utf-8") as file:
-        for user_id in speakers:
-            name = names.get(user_id, "User")
-            for group in collected[user_id]:
-                record = {
-                    "start": group["start"],
-                    "end": group["end"],
-                    "speaker": user_id,
-                    "name": name,
-                    "text": group["text"],
-                    "source": "retranscription",
-                }
-                file.write(json.dumps(record, ensure_ascii=False) + "\n")
-                lines.append(f"[{format_timestamp(group['start'])}] {name} ({user_id}): {group['text']}")
-                segments += 1
-    (variant / "transcript.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        collected = get_stream_pool().run(
+            model, _transcribe_speakers, directory, speakers, names, language, start, end,
+        )
+        segments = 0
+        lines = []
+        with (work / SEGMENTS_FILE).open("w", encoding="utf-8") as file:
+            for user_id in speakers:
+                name = names.get(user_id, "User")
+                for group in collected[user_id]:
+                    record = {
+                        "start": group["start"],
+                        "end": group["end"],
+                        "speaker": user_id,
+                        "name": name,
+                        "text": group["text"],
+                        "source": "retranscription",
+                    }
+                    file.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    lines.append(f"[{format_timestamp(group['start'])}] {name} ({user_id}): {group['text']}")
+                    segments += 1
+        (work / "transcript.txt").write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        variant = root / tag
+        suffix = 2
+        while variant.exists():
+            variant = root / f"{tag}-{suffix}"
+            suffix += 1
+        work.rename(variant)
+    except BaseException:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
     return Retranscription(variant, variant.name, segments)
 
 
