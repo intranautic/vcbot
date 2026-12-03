@@ -14,14 +14,16 @@ import shutil
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
 from functools import partial
-from weakref import WeakValueDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import discord
 import yt_dlp
 from discord.ext import commands
 
 from . import config
+from .destinations import favorite_name, joinable_voice_channels, read_favorites, write_favorites
 from .speech import (
     VOICE_PATTERN,
     available_voices,
@@ -31,7 +33,9 @@ from .speech import (
     synthesize_speech,
 )
 from .transcription import (
+    LEVEL_WINDOW,
     TranscribingVoiceClient,
+    input_level,
     prepare_model,
     recording_models,
     transcript_tail,
@@ -75,10 +79,20 @@ bot = SelfBot(
 )
 voice_lock = asyncio.Lock()
 preparing_playback = set()
+playback_labels = WeakKeyDictionary()
+playback_queues = WeakKeyDictionary()
 preparing_recording = {}
 last_recorded_channel = {}
 remote_voice_clients = WeakValueDictionary()
 vad_default = config.settings.whisper_vad
+
+
+@dataclass(slots=True)
+class PlaybackQueue:
+    channel_id: int
+    pending: list[str] = field(default_factory=list)
+    task: asyncio.Task | None = None
+    loading: str | None = None
 
 
 def remote_voice_in_context(ctx):
@@ -106,6 +120,8 @@ def voice_in_context(ctx):
 
 
 def join_hint(ctx):
+    if ctx.channel.id == 0:
+        return f"No active voice connection here. Use `{COMMAND_PREFIX}join <server voice channel link>` or `:use`."
     usage = "join [name, mention, or channel ID]" if ctx.guild else "join"
     return f"No active voice connection here. Use `{COMMAND_PREFIX}{usage}` to connect."
 
@@ -201,18 +217,25 @@ async def prepare_playback(ctx, voice):
         logger.debug("Could not clear the account's self-mute state", exc_info=True)
 
 
-async def start_playback(ctx, load_source, *, signal_type, busy_message, missing_message=None):
+async def start_playback(
+    ctx, load_source, *, signal_type, busy_message, missing_message=None, label=None, queued_voice=None,
+):
     """Reserve one playback slot while the source is prepared off the event loop."""
     async with voice_lock:
-        voice = voice_in_context(ctx)
-        if not voice or not voice.is_connected():
+        voice, queue = queued_voice if queued_voice else (voice_in_context(ctx), None)
+        if not voice or not voice.is_connected() or (
+            queue is not None and (
+                playback_queues.get(voice) is not queue or voice.channel.id != queue.channel_id
+            )
+        ):
             raise ValueError(missing_message or join_hint(ctx))
-        if voice in preparing_playback or voice.is_playing() or voice.is_paused():
+        if voice in preparing_playback or voice in playback_labels or voice.is_playing() or voice.is_paused():
             raise ValueError(busy_message)
         channel_id = voice.channel.id
         preparing_playback.add(voice)
 
     source = None
+    loop = asyncio.get_running_loop()
     try:
         preparation = asyncio.create_task(asyncio.to_thread(load_source))
         try:
@@ -221,16 +244,27 @@ async def start_playback(ctx, load_source, *, signal_type, busy_message, missing
             preparation.add_done_callback(_discard_prepared_audio)
             raise
         async with voice_lock:
-            if voice_in_context(ctx) is not voice or not voice.is_connected() or voice.channel.id != channel_id:
+            if (not voice.is_connected() or voice.channel.id != channel_id
+                    or (queue is None and voice_in_context(ctx) is not voice)):
                 raise ValueError("The voice connection changed. Join voice here and retry.")
+            marker = object()
+
             def after_playback(error):
                 if error is not None:
                     logger.error("Playback failed (channel=%s)", channel_id, exc_info=error)
                 else:
                     logger.debug("Playback ended (channel=%s)", channel_id)
+                try:
+                    loop.call_soon_threadsafe(_playback_finished, ctx, voice, marker)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
 
             await prepare_playback(ctx, voice)
+            if not voice.is_connected() or voice.channel.id != channel_id:
+                raise ValueError("The voice connection changed. Join voice here and retry.")
             voice.play(source, signal_type=signal_type, after=after_playback)
+            playback_labels[voice] = (marker, getattr(source, "title", None) or label or "TTS")
             logger.debug("Playback started (channel=%s)", channel_id)
             playing_source, source = source, None
             return playing_source
@@ -238,6 +272,55 @@ async def start_playback(ctx, load_source, *, signal_type, busy_message, missing
         preparing_playback.discard(voice)
         if source is not None:
             source.cleanup()
+        _start_queue(ctx, voice)
+
+
+def _playback_finished(ctx, voice, marker):
+    if playback_labels.get(voice, (None,))[0] is marker:
+        playback_labels.pop(voice, None)
+    _start_queue(ctx, voice)
+
+
+def _start_queue(ctx, voice):
+    queue = playback_queues.get(voice)
+    if queue is None:
+        return
+    if not voice.is_connected() or voice.channel.id != queue.channel_id:
+        _discard_queue(voice)
+        return
+    if queue.pending and queue.task is None and voice not in preparing_playback and voice not in playback_labels:
+        if not (voice.is_playing() or voice.is_paused()):
+            queue.task = asyncio.create_task(_play_next(ctx, voice, queue))
+
+
+def _discard_queue(voice):
+    queue = playback_queues.pop(voice, None)
+    playback_labels.pop(voice, None)
+    if queue is not None and queue.task is not None and queue.task is not asyncio.current_task():
+        queue.task.cancel()
+
+
+async def _play_next(ctx, voice, queue):
+    try:
+        while queue.pending and voice.is_connected() and voice.channel.id == queue.channel_id:
+            if voice in preparing_playback or voice in playback_labels or voice.is_playing() or voice.is_paused():
+                return
+            queue.loading = queue.pending.pop(0)
+            try:
+                await _play_target(ctx, queue.loading, queued_voice=(voice, queue))
+            except Exception:
+                logger.warning("Could not play queued audio (channel=%s)", queue.channel_id, exc_info=True)
+                try:
+                    await ctx.send("Couldn't play a queued item. Moving on to the next item.")
+                except (discord.HTTPException, OSError):
+                    logger.debug("Couldn't report playback error", exc_info=True)
+                continue
+            return
+    finally:
+        queue.loading = None
+        queue.task = None
+        if not asyncio.current_task().cancelling() and playback_queues.get(voice) is queue:
+            _start_queue(ctx, voice)
 
 
 @bot.event
@@ -317,10 +400,20 @@ def guild_voice_channel(ctx, target):
     raise ValueError("No voice channel with that name was found in this server.")
 
 
-@bot.command(usage="[voice channel or link | server_id channel_id]")
+@bot.command(usage="[voice channel or link | server_id channel_id | @favorite]")
 async def join(ctx: commands.Context, *, target: str = ""):
     """Join this private call or a server voice channel by link, name, mention, or IDs."""
     target = target.strip()
+    if target.startswith("@"):
+        try:
+            alias = favorite_name(target[1:])
+            destination = read_favorites(ctx.bot.user.id).get(alias)
+            if destination is None:
+                raise ValueError(f"No voice favorite named `{alias}`.")
+            target = " ".join(map(str, destination))
+        except ValueError as error:
+            await ctx.send(str(error))
+            return
     link = target[1:-1] if target.startswith("<") and target.endswith(">") else target
     is_link = link.lower().startswith(("https://", "http://"))
     ids = VOICE_CHANNEL_LINK.fullmatch(link) if is_link else re.fullmatch(
@@ -340,7 +433,10 @@ async def join(ctx: commands.Context, *, target: str = ""):
     else:
         channel = ctx.channel
         if not isinstance(channel, (discord.DMChannel, discord.GroupChannel)):
-            await ctx.send(f"Use `{COMMAND_PREFIX}join` in a direct message or group DM.")
+            if channel.id == 0:
+                await ctx.send(join_hint(ctx))
+            else:
+                await ctx.send(f"Use `{COMMAND_PREFIX}join` in a direct message or group DM.")
             return
         if target and (not re.fullmatch(r"[0-9]{1,20}", target) or int(target) != channel.id):
             await ctx.send(f"Send `{COMMAND_PREFIX}join` in the conversation whose call you want to join.")
@@ -351,6 +447,7 @@ async def join(ctx: commands.Context, *, target: str = ""):
     async with voice_lock:
         voice = guild.voice_client if guild else ctx.bot.voice_client
         if voice and (getattr(voice.channel, "id", None) != channel.id or not voice.is_connected()):
+            _discard_queue(voice)
             await voice.disconnect(force=True)
             voice = None
         if voice is None:
@@ -367,6 +464,94 @@ async def join(ctx: commands.Context, *, target: str = ""):
     if guild is not None and guild != ctx.guild:
         record_hint += " here or in the destination server"
     await ctx.send(f"Connected to {voice_destination(ctx, channel)}. {record_hint} to begin recording.")
+
+
+async def _send_lines(ctx, heading, lines):
+    pages = commands.Paginator(prefix=None, suffix=None, max_size=1000)
+    pages.add_line(heading)
+    for line in lines:
+        pages.add_line(line)
+    for page in pages.pages:
+        await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
+
+
+def _discovery_guild(ctx, server):
+    if not server and ctx.guild is not None:
+        return ctx.guild
+    if re.fullmatch(r"[0-9]{1,20}", server):
+        guild = ctx.bot.get_guild(int(server))
+        if guild is not None:
+            return guild
+    elif server:
+        matches = [guild for guild in ctx.bot.guilds if guild.name.casefold() == server.casefold()]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            raise ValueError(f"Multiple servers have that name. Use the server ID from `{COMMAND_PREFIX}list servers`.")
+    raise ValueError(
+        f"Use `{COMMAND_PREFIX}discover <server name or ID>`. Find IDs with `{COMMAND_PREFIX}list servers`."
+    )
+
+
+@bot.command(usage="[server name or ID]")
+async def discover(ctx: commands.Context, *, server: str = ""):
+    """List joinable voice channels and their occupancy."""
+    try:
+        guild = _discovery_guild(ctx, server.strip())
+    except ValueError as error:
+        await ctx.send(str(error))
+        return
+    if guild.me is None:
+        await ctx.send("Couldn't determine your permissions in that server.")
+        return
+    lines = []
+    for channel in joinable_voice_channels(guild):
+        count, limit = len(channel.members), channel.user_limit
+        name = discord.utils.escape_markdown(channel.name)
+        occupancy = f"{count}/{limit}" if limit else str(count)
+        lines.append(f"- {name} · {occupancy} connected · `{COMMAND_PREFIX}join {guild.id} {channel.id}`")
+    name = discord.utils.escape_markdown(guild.name)
+    await _send_lines(ctx, f"**Voice channels in {name}**", lines or ["No joinable voice channels found."])
+
+
+@bot.command(usage="[add <alias> | remove <alias>]")
+async def favorite(ctx: commands.Context, *, args: str = ""):
+    """List or manage saved server voice channels."""
+    try:
+        favorites = read_favorites(ctx.bot.user.id)
+        if not args.strip():
+            lines = []
+            for alias, (server_id, channel_id) in sorted(favorites.items()):
+                try:
+                    channel = remote_voice_channel(ctx, server_id, channel_id)
+                except ValueError:
+                    location = f"unavailable ({server_id}/{channel_id})"
+                else:
+                    location = discord.utils.escape_markdown(f"{channel.guild.name} / {channel.name}")
+                lines.append(f"- `{COMMAND_PREFIX}join @{alias}` · {location}")
+            await _send_lines(ctx, "**Voice favorites**", lines or ["No voice favorites yet."])
+            return
+        words = args.split()
+        if len(words) != 2 or words[0].lower() not in ("add", "remove"):
+            raise ValueError(f"Usage: `{COMMAND_PREFIX}favorite [add <alias> | remove <alias>]`.")
+        action, alias = words[0].lower(), favorite_name(words[1])
+        if action == "add":
+            voice = voice_in_context(ctx)
+            if not voice or not voice.is_connected() or not isinstance(voice.channel, discord.VoiceChannel):
+                raise ValueError("Connect to a server voice channel before saving a favorite.")
+            if alias in favorites:
+                raise ValueError(f"`{alias}` already exists. Remove it before reusing the name.")
+            favorites[alias] = [voice.channel.guild.id, voice.channel.id]
+            reply = f"Saved `{alias}`. Use `{COMMAND_PREFIX}join @{alias}` to return."
+        else:
+            if alias not in favorites:
+                raise ValueError(f"No voice favorite named `{alias}`.")
+            del favorites[alias]
+            reply = f"Removed `{alias}`."
+        write_favorites(ctx.bot.user.id, favorites)
+    except ValueError as error:
+        reply = str(error)
+    await ctx.send(reply)
 
 
 @bot.command()
@@ -451,6 +636,41 @@ async def gpu(ctx: commands.Context):
     """Check local Whisper GPU acceleration without loading a model."""
     status = await asyncio.to_thread(gpu_status)
     await ctx.send(status, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="list", usage="dms|servers")
+async def list_destinations(ctx: commands.Context, *, category: str = ""):
+    """List direct messages or servers and their IDs."""
+    category = category.strip().casefold()
+    if category == "dms":
+        try:
+            destinations = await ctx.bot.fetch_private_channels()
+        except discord.HTTPException:
+            await ctx.send("Discord could not load your DMs. Try again later.")
+            return
+        heading = "DMs and group DMs"
+    elif category == "servers":
+        destinations = ctx.bot.guilds
+        heading = "Servers"
+    else:
+        await ctx.send(f"Usage: `{COMMAND_PREFIX}list dms` or `{COMMAND_PREFIX}list servers`.")
+        return
+
+    if not destinations:
+        await ctx.send(f"No {heading.lower()} found.")
+        return
+
+    # Discord counts UTF-16 units; 1,000 Python characters always fit.
+    pages = commands.Paginator(prefix=None, suffix=None, max_size=1000)
+    pages.add_line(f"**{heading} ({len(destinations)})**")
+    for name, destination_id in sorted(
+        ((str(destination), destination.id) for destination in destinations),
+        key=lambda entry: (entry[0].casefold(), entry[1]),
+    ):
+        name = discord.utils.escape_markdown(" ".join(name.split()))
+        pages.add_line(f"- {name} — `{destination_id}`")
+    for page in pages.pages:
+        await ctx.send(page, allowed_mentions=discord.AllowedMentions.none())
 
 
 @bot.command()
@@ -602,6 +822,19 @@ async def voices(ctx: commands.Context, *, query: str = ""):
     await ctx.send("\n".join(lines))
 
 
+async def _play_target(ctx, target, *, queued_voice=None):
+    is_link = is_url_target(target)
+    loader = load_audio_stream if is_link else load_audio_file
+    return await start_playback(
+        ctx, partial(loader, target),
+        signal_type="music" if is_link else "voice", label=target, queued_voice=queued_voice,
+        busy_message=(
+            "Audio is already playing or being prepared here. "
+            f"Use `{COMMAND_PREFIX}skip` to stop active playback."
+        ),
+    )
+
+
 @bot.command()
 async def play(ctx: commands.Context, *, query: str = ""):
     """Play a YouTube or SoundCloud link, or a local audio file, in voice."""
@@ -611,17 +844,7 @@ async def play(ctx: commands.Context, *, query: str = ""):
         return
 
     try:
-        is_link = is_url_target(target)
-        loader = load_audio_stream if is_link else load_audio_file
-        source = await start_playback(
-            ctx,
-            partial(loader, target),
-            signal_type="music" if is_link else "voice",
-            busy_message=(
-                "Audio is already playing or being prepared here. "
-                f"Use `{COMMAND_PREFIX}skip` to stop active playback."
-            ),
-        )
+        source = await _play_target(ctx, target)
     except (FileNotFoundError, ValueError) as error:
         await ctx.send(str(error))
         return
@@ -634,8 +857,72 @@ async def play(ctx: commands.Context, *, query: str = ""):
         await ctx.send("FFmpeg couldn't decode that audio source.")
         return
 
-    if is_link and getattr(source, "title", None):
+    if is_url_target(target) and getattr(source, "title", None):
         await ctx.send(f"Playing **{source.title}**.", allowed_mentions=discord.AllowedMentions.none())
+
+
+def _queue_position(raw, size):
+    if re.fullmatch(r"[0-9]{1,2}", raw) and 1 <= int(raw) <= size:
+        return int(raw) - 1
+    raise ValueError("That position isn't in the pending queue.")
+
+
+def _edit_queue(pending, action, argument):
+    if action == "add" and argument:
+        if len(pending) >= 50:
+            raise ValueError("The playback queue is full (50 pending items).")
+        pending.append(argument)
+        return f"Added playback item {len(pending)}."
+    if action == "clear" and not argument:
+        pending.clear()
+        return "Cleared pending playback."
+    if action == "remove" and argument:
+        pending.pop(_queue_position(argument, len(pending)))
+        return f"Removed playback item {argument}."
+    if action == "move" and len(argument.split()) == 2:
+        before, after = argument.split()
+        source = _queue_position(before, len(pending))
+        destination = _queue_position(after, len(pending))
+        pending.insert(destination, pending.pop(source))
+        return f"Moved playback item {before} to {after}."
+    raise ValueError(f"Usage: `{COMMAND_PREFIX}queue [add <URL or path> | remove <n> | move <from> <to> | clear]`.")
+
+
+@bot.command(usage="[add <URL or path> | remove <n> | move <from> <to> | clear]")
+async def queue(ctx: commands.Context, *, args: str = ""):
+    """Show or edit the active voice connection's playback queue."""
+    voice = voice_in_context(ctx)
+    if not voice or not voice.is_connected():
+        await ctx.send(join_hint(ctx))
+        return
+    state = playback_queues.get(voice)
+    if state is None or state.channel_id != voice.channel.id:
+        if state is not None:
+            _discard_queue(voice)
+        state = PlaybackQueue(voice.channel.id)
+        playback_queues[voice] = state
+    if args.strip():
+        action, *words = args.strip().split(maxsplit=1)
+        try:
+            reply = _edit_queue(state.pending, action.lower(), words[0] if words else "")
+        except ValueError as error:
+            reply = str(error)
+        _start_queue(ctx, voice)
+        await ctx.send(reply)
+        return
+    label = playback_labels.get(voice, (None, "audio"))[1]
+    status = "Idle"
+    if voice.is_playing() or voice.is_paused() or voice in playback_labels:
+        verb = "Paused" if voice.is_paused() else "Playing"
+        status = f"{verb}: {_queue_label(label)}"
+    elif state.loading or voice in preparing_playback:
+        status = f"Preparing: {_queue_label(state.loading or 'audio')}"
+    lines = [f"{index}. {_queue_label(target)}" for index, target in enumerate(state.pending, 1)]
+    await _send_lines(ctx, f"**Playback queue** · {status}", lines or ["No pending items."])
+
+
+def _queue_label(target):
+    return discord.utils.escape_markdown(" ".join(target.split())[:180])
 
 
 @bot.command()
@@ -740,8 +1027,109 @@ def _parse_record_options(raw: str | None):
 
 
 @bot.command()
+async def stats(ctx: commands.Context):
+    """Show live recording lag, skipped audio and write health."""
+    voice = voice_in_context(ctx)
+    if not voice or not voice.recording:
+        await ctx.send("No active recording here.")
+        return
+    lines = voice.recording.health(voice.speakers.values(), asyncio.get_running_loop().time())
+    await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+
+def _call_members(ctx, voice):
+    channel = voice.channel
+    if isinstance(channel, discord.DMChannel):
+        return [user for user in (ctx.bot.user, channel.recipient) if user is not None]
+    if isinstance(channel, discord.GroupChannel):
+        return [ctx.bot.user, *channel.recipients]
+    return channel.members
+
+
+def _measure_levels(snapshot, vad):
+    return {
+        user_id: (packets[-1][0], *input_level([pcm for _, pcm in packets], vad))
+        for user_id, packets in snapshot.items() if packets
+    }
+
+
+@bot.command()
+async def levels(ctx: commands.Context):
+    """Show a five-second snapshot of speaker input levels during recording."""
+    voice = voice_in_context(ctx)
+    if not voice or not voice.recording:
+        await ctx.send("No active recording here.")
+        return
+    recording = voice.recording
+    now = asyncio.get_running_loop().time()
+    snapshot = voice.level_snapshot(now)
+    member_names = {member.id: member.display_name for member in _call_members(ctx, voice)}
+    vad = recording.vad
+    readings = await asyncio.to_thread(_measure_levels, snapshot, vad)
+    if recording is not voice.recording:
+        await ctx.send("The recording ended while measuring levels.")
+        return
+    lines = []
+    for user_id in sorted(set(member_names) | snapshot.keys()):
+        name = discord.utils.escape_markdown(member_names.get(user_id, f"User {user_id}"))
+        if user_id in recording.excluded:
+            detail = "excluded"
+        elif user_id in readings:
+            stamp, peak, speech = readings[user_id]
+            db = f"{20 * math.log10(peak):.1f} dBFS" if peak else "silence"
+            activity = (" · speech detected" if speech else " · no speech detected") if vad else ""
+            detail = f"last packet {max(0, now - stamp):.1f}s ago · peak {db}{activity}"
+        else:
+            detail = "no packets in this window"
+        lines.append(f"- {name} (`{user_id}`): {detail}")
+    await _send_lines(ctx, f"**Speaker levels · last {LEVEL_WINDOW:g}s**", lines or ["No speakers found."])
+
+
+def _recording_user(ctx, voice, target):
+    numeric = re.fullmatch(r"(?:<@!?([0-9]{1,20})>|([0-9]{1,20}))", target)
+    if numeric:
+        return int(numeric[1] or numeric[2])
+    matches = {
+        member.id for member in _call_members(ctx, voice)
+        if target.casefold() in (member.display_name.casefold(), member.name.casefold())
+    }
+    if len(matches) == 1:
+        return matches.pop()
+    raise ValueError("Use a user mention or ID, or an unambiguous name in the call.")
+
+
+async def _record_exclusion(ctx, action, target):
+    voice = voice_in_context(ctx)
+    if not voice or not voice.recording:
+        await ctx.send("No active recording here.")
+        return
+    if action == "excluded" and not target:
+        lines = [f"- `{user_id}`" for user_id in sorted(voice.recording.excluded)]
+        await _send_lines(ctx, "**Excluded from this recording**", lines or ["No speakers excluded."])
+        return
+    if not target or action == "excluded":
+        await ctx.send(f"Usage: `{COMMAND_PREFIX}record exclude <user>` or `{COMMAND_PREFIX}record include <user>`.")
+        return
+    try:
+        user_id = _recording_user(ctx, voice, target)
+    except ValueError as error:
+        await ctx.send(str(error))
+        return
+    excluded = action == "exclude"
+    voice.set_recording_exclusion(user_id, excluded)
+    if excluded:
+        await ctx.send(f"New audio from user `{user_id}` won't be saved or transcribed in this recording.")
+    else:
+        await ctx.send(f"Capture and transcription enabled for user `{user_id}` in this recording.")
+
+
+@bot.command(usage="[model/options | exclude <user> | include <user> | excluded]")
 async def record(ctx: commands.Context, *, model: str = None):
     """Record with optional overrides for the configured Whisper model, language, and VAD."""
+    words = (model or "").split(maxsplit=1)
+    if words and words[0].lower() in ("exclude", "include", "excluded"):
+        await _record_exclusion(ctx, words[0].lower(), words[1].strip() if len(words) > 1 else "")
+        return
     parsed, error_message = _parse_record_options(model)
     if error_message:
         await ctx.send(error_message)
@@ -875,6 +1263,7 @@ async def leave(ctx: commands.Context):
             finishing = voice.recording is not None or (
                 voice.finishing is not None and not voice.finishing.done()
             )
+            _discard_queue(voice)
             await voice.disconnect()
             logger.debug("Voice left (chat=%s, channel=%s)", ctx.channel.id, channel_id)
             response = "Disconnected from voice."
@@ -918,4 +1307,12 @@ def run(token):
     logging.getLogger("faster_whisper").disabled=True
     if config.settings.debug:
         logger.setLevel(logging.DEBUG)
-    bot.run(token, log_handler=None)
+    if config.settings.interactive:
+        from .terminal import run_terminal
+
+        try:
+            asyncio.run(run_terminal(bot, token, COMMAND_PREFIX))
+        except KeyboardInterrupt:
+            pass
+    else:
+        bot.run(token, log_handler=None)

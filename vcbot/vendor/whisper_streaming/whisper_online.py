@@ -533,9 +533,17 @@ class OnlineASRProcessor:
         Returns: a tuple (beg_timestamp, end_timestamp, "text"), or (None, None, "").
         The non-empty text is confirmed (committed) partial transcript.
         """
+        request = self.prepare_iteration()
+        if request is None:
+            return (None, None, "")
+        audio, prompt = request
+        return self.commit_iteration(self.asr.transcribe(audio, init_prompt=prompt))
+
+    def prepare_iteration(self):
+        """Return the retained audio and prompt for a pending inference."""
         audio_buffer = self._materialize_audio()
         if audio_buffer.size == 0:
-            return (None, None, "")
+            return None
 
         prompt, non_prompt = self.prompt()
         if logger.isEnabledFor(logging.DEBUG):
@@ -545,8 +553,10 @@ class OnlineASRProcessor:
                 f"transcribing {len(audio_buffer)/self.SAMPLING_RATE:2.2f} seconds "
                 f"from {self.buffer_time_offset:2.2f}"
             )
-        res = self.asr.transcribe(audio_buffer, init_prompt=prompt)
+        return audio_buffer, prompt
 
+    def commit_iteration(self, res):
+        """Apply inference results to this speaker's hypothesis buffer."""
         # transform to [(beg,end,"word1"), ...]
         tsw = self.asr.ts_words(res)
 

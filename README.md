@@ -11,60 +11,73 @@ the Opus shared library for voice. On Debian or Ubuntu:
 
 ```sh
 sudo apt install ffmpeg espeak-ng libopus0 python3-venv
-python3 -m venv .venv
-make install                 # or: .venv/bin/pip install -e ".[dev]"
 ```
 
-`make install` creates the virtualenv if needed and installs the project in
-editable mode, which also puts the `vcbot` command on the environment's `PATH`.
+From a checkout, install into the Python environment you already use:
+
+```sh
+python -m pip install .
+vcbot
+```
+
+You can also install a release wheel with `python -m pip install path/to/vcbot-<version>-py3-none-any.whl`.
+Use a virtual environment if your system Python is externally managed. Once
+installed, `vcbot` and `python -m vcbot` run from any directory.
 
 CPU transcription needs no CUDA libraries. For NVIDIA GPU transcription,
 install CUDA 12 cuBLAS and cuDNN 9. The bot loads them from the system or
 from NVIDIA's wheels installed in the same Python environment:
 
 ```sh
-make install-cuda            # or: .venv/bin/pip install -e ".[cuda]"
+python -m pip install ".[cuda]"
 ```
 
-On Windows, install the same wheel set with
-`.venv\Scripts\pip install -e ".[cuda]"`, or make the CUDA and cuDNN DLLs
-available on `PATH`.
+On Windows, run the same command in your Python environment or make the CUDA
+and cuDNN DLLs available on `PATH`.
 
-For AMD GPU transcription on Linux x86-64, `make install-rocm` creates
-`.venv-rocm` and installs ROCm PyTorch and the Transformers Whisper backend:
+### AMD GPU (ROCm, Linux x86-64)
+
+The installer checks the active Python and then `/usr/bin/python3` for ROCm
+PyTorch 2.6 or newer. It checks FP16 execution when a GPU is visible. From a
+checkout, run:
 
 ```sh
-make install-rocm
-.venv-rocm/bin/vcbot --whisper-backend rocm
+sh packaging/install-rocm.sh --editable
 ```
 
-The default PyTorch wheel index is ROCm 7.2. Set `ROCM_INDEX_URL` if your GPU
-requires a different [PyTorch ROCm wheel index](https://pytorch.org/get-started/locally/).
-If your distribution already provides a working ROCm PyTorch, you can use it
-instead of downloading a wheel:
+If ROCm PyTorch is in an externally managed distro Python, use a reusable
+environment that can see its packages. `--python` also lets you select
+another interpreter explicitly:
 
 ```sh
-ROCM_SYSTEM_PYTHON=/usr/bin/python3 make install-rocm
-.venv-rocm-system/bin/vcbot --whisper-backend rocm
+sh packaging/install-rocm.sh --editable --python /usr/bin/python3 --venv .venv-rocm
 ```
 
-Use the `vcbot` executable printed by the installer so the bot runs with the
-same Python environment as ROCm PyTorch. The installer checks FP16 GPU
-execution when a GPU is visible.
-For manual installs, install a compatible ROCm build of PyTorch before
-installing the `.[rocm]` extra in the same environment.
+If no compatible Torch is found, add `--install-torch` to explicitly allow a
+wheel download. Set `ROCM_INDEX_URL` to choose a
+[PyTorch ROCm wheel index](https://pytorch.org/get-started/locally/) other than
+the default ROCm 7.2 index. For a manual install using a Python that already
+has compatible ROCm PyTorch, run `python -m pip install ".[rocm]"`.
+
+Use the launch command printed by the installer so the bot runs with the same
+interpreter as ROCm PyTorch.
 
 Run `>gpu` in Discord to check whether the installed CUDA and ROCm backends
 can use a GPU. This check does not download models or require a voice connection.
 
+ROCm Whisper uses `$XDG_CONFIG_HOME/miopen` for MIOpen's per-user tuning data
+when `XDG_CONFIG_HOME` is an absolute path, or `~/.config/miopen` otherwise.
+Set `MIOPEN_USER_DB_PATH` before launching the bot to use a different directory.
+MIOpen still checks its installed tuning database separately, so it may warn
+about an unreadable `.HIP.fdb.txt` under `/opt/rocm` even with a user database.
+
 On Linux x86-64, you can also extract the `vcbot-<version>-rocm-linux-x86_64.zip`
 from a GitHub release and run `sh install-rocm.sh` in the extracted directory.
-The installer needs `uv` and creates `.venv-rocm` with Python 3.13, ROCm 7.2
-PyTorch, and the packaged vcbot wheel. It accepts the same `ROCM_INDEX_URL`
-and `ROCM_SYSTEM_PYTHON` settings as `make install-rocm`.
+The release installer accepts the same options except `--editable`.
 
-Set `DISCORD_USER_TOKEN` in the environment and run `vcbot`. From a checkout that
-is not installed, `python -m vcbot` is equivalent.
+## Running the bot
+
+Set `DISCORD_USER_TOKEN` in the environment and run `vcbot`.
 Keep the token out of source files and shell history. This program signs in
 as a user account; Discord prohibits selfbots on its platform.
 
@@ -83,6 +96,7 @@ vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 | Flag | Environment variable | Default |
 | --- | --- | --- |
 | `--discord-user-token` | `DISCORD_USER_TOKEN` | Required |
+| `--interactive` | — | Off; open a local command prompt alongside the connected bot |
 | `--prefix` | `SELFBOT_PREFIX` | `>` |
 | `--reply-delete-after` | `SELFBOT_REPLY_DELETE_AFTER` | 20 seconds |
 | `--voice-timeout` | `SELFBOT_VOICE_TIMEOUT` | 20 seconds |
@@ -102,7 +116,45 @@ vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 
 ## Commands
 
-Type these as regular messages. Replies, including help and transcript
+Run `vcbot --interactive` in a terminal on Linux, macOS, or Windows to control
+the bot without sending Discord messages. The bot still signs in to Discord for
+voice and continues to accept chat commands. Wait for the `vcbot>` prompt, then
+type `help` or any command below, with or without the configured chat prefix.
+Replies and long transcripts are printed in the terminal.
+
+```text
+vcbot> join https://discord.com/channels/<server_id>/<voice_channel_id>
+vcbot> record --language en
+vcbot> log 10
+vcbot> stop
+vcbot> leave
+vcbot> :quit
+```
+
+Browse voice destinations with `:ls`, `:cd <directory>`, and `:pwd`. The root
+contains `/guilds` and `/dms`. Servers contain category folders and any
+uncategorized voice channels; `/dms` contains direct and group conversations.
+Use names or the IDs shown by `:ls`. Use `:cd ..` to go up or `:cd /` to go back
+to the root.
+
+```text
+:cd /guilds/My Server/Team Calls
+:ls
+>join Daily Sync
+:cd /dms
+:ls
+>join Alice
+```
+
+Use a channel ID if several channels have the same name. You can also join
+by full path, such as `>join /dms/Alice`. Joining a listed channel selects it
+for follow-up commands like `>record`; browsing alone doesn't change that selection.
+
+Use `:use <channel ID or Discord channel link>` to select a channel directly.
+`:where` shows the selected command channel and `:use clear` clears it.
+`:quit`, Ctrl+C, or end-of-input closes the bot and saves any still-finalizing recordings.
+
+You can also type these commands as regular Discord messages. Chat replies, including help and transcript
 attachments, are visible in the conversation before being deleted after
 about 20 seconds. Only the signed-in account can run commands directly;
 other users can invoke `@mention >tts ...`.
@@ -110,7 +162,11 @@ other users can invoke `@mention >tts ...`.
 | Command | What it does |
 | --- | --- |
 | `>help`, `>ping` | Show command help or gateway latency. |
+| `>list dms` | List direct messages and group DMs with channel IDs you can pass to `:use` in the terminal. |
+| `>list servers` | List the signed-in account's servers with their server IDs. |
+| `>discover [server name or ID]` | List joinable voice channels, their occupancy, and copyable join commands. Defaults to the current server. |
 | `>join [voice channel or link]` or `>join <server_id> <channel_id>` | Join the current DM/group call or a server voice channel. Links and ID pairs work from outside that server. |
+| `>favorite [add <alias> \| remove <alias>]` | List or manage saved server voice channels. Save the connected channel with `>favorite add standup`, then return with `>join @standup`. |
 | `>vc_active` | Show which voice session this conversation controls, including connection, playback, and recording status. |
 | `>vc_list` | List who is connected and whether each person is muted or deafened. Uses the current voice channel's chat, your connected channel in the server, or the active DM/group call. |
 | `>diagnostics` | Check gateway and voice connectivity, local tools, and recording packet and queue counts. |
@@ -119,8 +175,12 @@ other users can invoke `@mention >tts ...`.
 | `>voices [query]` | List or filter installed voices and variants. |
 | `>play <url or path>` | Play a public YouTube or SoundCloud link, or an audio file on the machine running the bot. Links use yt-dlp and FFmpeg. |
 | `>pause`, `>resume`, `>skip` | Control active playback. Recording continues independently. |
+| `>queue [add <URL or path> \| remove <n> \| move <from> <to> \| clear]` | Show current and pending playback or edit the connection's queue. Pending positions start at 1. |
 | `>models` | List the model names accepted by `>record`, including models that download on first use. |
 | `>record [--language <code\|auto>] [--vad\|--no-vad] [model]` | Start recording and transcribing the active call. The language defaults to the configured `en` and skips per-chunk language detection. VAD defaults to the configured value. |
+| `>record exclude <user>`, `>record include <user>`, `>record excluded` | Manage or list speaker exclusions for the active recording. Use a user mention, ID, or unambiguous name in the call. |
+| `>stats` | Show recording duration, the age of the oldest unfinished audio, skipped transcription, and WAV/transcript write status. |
+| `>levels` | Show each speaker's last packet and peak decoded level over five seconds while recording. Reports speech detection when VAD is on. |
 | `>vad` | Toggle Silero VAD on or off. Applies to the active recording immediately and becomes the default for later recordings. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
 | `>stop` | Finish writing the recording and transcript without leaving voice. |
@@ -136,6 +196,16 @@ commands in the conversation that started the join or in the destination
 server. Replies (including `>vc_list` and `>log`) appear where you run the
 command. Run `>join` for a local channel or call to switch that conversation
 back to local controls.
+
+Favorites are saved per account in the recordings directory and survive channel
+renames. The playback queue starts automatically when the call is idle and
+advances after playback ends or you use `>skip`. `>queue clear` removes pending
+items; current playback or an item already preparing continues.
+
+Excluding a speaker blocks new audio from both WAV capture and transcription
+until they are included again or you start a new recording. Audio captured
+before exclusion still saves and finishes transcribing. `>stats` reports WAV
+writes separately from audio skipped under transcription load.
 
 TTS options go before the text: `--voice` (`-v`, default `en-us+whisper`),
 `--speed` (`-s`, 80–450 words per minute), `--pitch` (`-p`, 0–99), and
@@ -164,6 +234,9 @@ that agree across successive passes, and trims completed segments to keep the
 working audio window short. A pause, speaker disconnect, or recording stop
 flushes any remaining words. WhisperStreaming uses faster-whisper with
 CTranslate2 on CPU and NVIDIA CUDA, and Transformers with PyTorch on AMD ROCm.
+On ROCm, one model can batch up to four ready speakers from the same call
+when their language and decoder prompt match. Each speaker's audio still runs
+in order; lone speakers are processed as soon as their audio is ready.
 If `auto` detects a CUDA setup error and ROCm is unavailable, it reports the CUDA
 error. Use `--whisper-backend cpu` to select CPU explicitly.
 
@@ -223,31 +296,32 @@ and `python -m vcbot` runs the same entry point; the version lives in
 `vcbot/__init__.py`.
 
 ```sh
-make build      # dist/vcbot-<version>.tar.gz and dist/vcbot-<version>-py3-none-any.whl
-make build-rocm # also builds dist/vcbot-<version>-rocm-linux-x86_64.zip
-make check      # build, install the wheel in a scratch venv, run --version and --help
+python -m pip install -e ".[dev]"
+python -m unittest discover -s tests
+python -m ruff check vcbot tests packaging
+python -m build
+python packaging/bundle_rocm.py dist/*.whl
 ```
 
-`make test` discovers the offline `unittest` suite in `tests/`. It covers
+`python -m build` produces a source archive and a universal wheel. The optional
+ROCm bundle adds the installer to that same wheel; neither step installs GPU
+dependencies or probes a device.
+
+The offline `unittest` suite covers
 configuration and CLI startup, Discord commands and voice receive, speech and
 media playback, recording, and Whisper inference and model pooling. It does not
 require a Discord token, remote media, external audio tools, or a GPU.
-`make lint` checks the package and tests with ruff, excluding vendored code.
-
-`setup.py` is a shim for tooling that still expects one: it reads every field
-back out of `pyproject.toml` at build time, so it cannot drift. `pyproject.toml`
-remains authoritative and hatchling remains the build backend.
 
 ### Continuous integration
 
 `.github/workflows/ci.yml` runs on every push to `master` and on pull requests:
 
-- **lint** — ruff over `vcbot/`, `tests/`, and `setup.py`.
+- **lint** — ruff over `vcbot/`, `tests/`, and `packaging/`.
 - **test** — the unit tests, the console script and `python -m vcbot` on Python
   3.11, 3.12 and 3.13.
 - **package** — builds the sdist, wheel and ROCm installer bundle. It installs
-  the sdist and wheel into throwaway environments, checks the wheel layout
-  and ROCm bundle, and verifies that `setup.py` agrees with the package metadata.
+  the sdist and wheel into throwaway environments, runs the entry points from
+  outside the checkout, and checks the wheel layout and ROCm bundle.
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which refuses to
 publish unless the tag matches `vcbot/__init__.py`, then attaches the built
@@ -262,6 +336,7 @@ Everything below lives in the `vcbot/` package.
 - `config.py` defines startup options, environment fallbacks, and defaults.
 - `main.py` registers commands, handles voice connections and playback
   reservations, and sets the reply deletion timer.
+- `terminal.py` runs the local prompt and routes commands through the same handlers.
 - `speech.py` prepares audio from eSpeak, local files, or yt-dlp links.
 - `transcription.py` receives Discord voice packets, segments audio, and
   writes WAVs and transcripts using bounded Whisper concurrency. While

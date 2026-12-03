@@ -37,7 +37,7 @@ jobs:
         run: uv pip install "ruff>=0.6"
 
       - name: ruff check
-        run: .venv/bin/ruff check vcbot tests setup.py
+        run: .venv/bin/ruff check vcbot tests packaging
 
   test:
     name: test ${{ matrix.python-version }}
@@ -89,24 +89,28 @@ jobs:
           python-version: "3.13"
 
       - name: Build sdist, wheel and ROCm bundle
-        run: make build-rocm
-
-      - name: Install the wheel into a clean environment
         run: |
-          uv venv .build-venv --python 3.13
-          uv pip install --python .build-venv/bin/python --no-deps dist/*.whl
-          .build-venv/bin/vcbot --version
-          .build-venv/bin/vcbot --help > /dev/null
+          uv build
+          python3 packaging/bundle_rocm.py dist/*.whl
 
-      - name: Install the sdist too
+      - name: Smoke test installed distributions outside the checkout
         run: |
-          uv venv .sdist-venv --python 3.13
-          uv pip install --python .sdist-venv/bin/python --no-deps dist/*.tar.gz
-          .sdist-venv/bin/vcbot --version
+          for artifact in "$GITHUB_WORKSPACE"/dist/*.whl "$GITHUB_WORKSPACE"/dist/*.tar.gz; do
+            scratch=$(mktemp -d)
+            uv venv "$scratch/env" --python 3.13
+            uv pip install --python "$scratch/env/bin/python" "$artifact"
+            (
+              cd "$scratch"
+              env/bin/python -c "import vcbot"
+              env/bin/vcbot --version
+              env/bin/vcbot --help > /dev/null
+              env/bin/python -m vcbot --help > /dev/null
+            )
+          done
 
       - name: Check distribution contents
         run: |
-          .sdist-venv/bin/python - <<'EOF'
+          python3 - <<'EOF'
           import glob, sys, tarfile, zipfile
 
           wheel = glob.glob("dist/*.whl")[0]
@@ -132,21 +136,11 @@ jobs:
           print(f"{wheel}: {len(names)} files, layout ok")
           EOF
 
-      - name: Check setup.py agrees with pyproject.toml
-        run: |
-          uv venv .legacy-venv --python 3.13
-          uv pip install --python .legacy-venv/bin/python --no-deps setuptools
-          version=$(.legacy-venv/bin/python setup.py --version 2>/dev/null)
-          name=$(.legacy-venv/bin/python setup.py --name 2>/dev/null)
-          expected=$(.sdist-venv/bin/python -c "import vcbot; print(vcbot.__version__)")
-          echo "setup.py: $name $version (package reports $expected)"
-          test "$name" = "vcbot"
-          test "$version" = "$expected"
-
       - name: Check the ROCm bundle
         run: |
           python3 -m zipfile -e dist/*-rocm-linux-x86_64.zip .rocm-bundle
           sh -n .rocm-bundle/install-rocm.sh
+          sh .rocm-bundle/install-rocm.sh --help
           cmp dist/*.whl .rocm-bundle/*.whl
 
       - uses: actions/upload-artifact@v4

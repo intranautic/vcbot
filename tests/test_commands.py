@@ -1,9 +1,10 @@
 import asyncio
 import unittest
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
-from weakref import WeakValueDictionary
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from weakref import WeakKeyDictionary, WeakValueDictionary
 
 import discord
 from discord.ext import commands
@@ -34,6 +35,25 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
             await app.EphemeralContext.send(object.__new__(app.EphemeralContext), "default")
             await app.EphemeralContext.send(object.__new__(app.EphemeralContext), "keep", delete_after=None)
         self.assertEqual([call.kwargs["delete_after"] for call in send.await_args_list], [9, None])
+
+    async def test_list_servers_paginates_and_disables_mentions(self):
+        guilds = []
+        for i in reversed(range(60)):
+            guild = MagicMock(id=i)
+            guild.__str__.return_value = f"**{i:02}** @everyone {'🎙' * 35}"
+            guilds.append(guild)
+        ctx = SimpleNamespace(bot=SimpleNamespace(guilds=guilds), send=AsyncMock())
+        await app.list_destinations.callback(ctx, category="servers")
+        self.assertGreater(ctx.send.await_count, 1)
+        pages = []
+        for call in ctx.send.await_args_list:
+            page = call.args[0]
+            self.assertLessEqual(len(page.encode("utf-16-le")), 4000)
+            self.assertEqual(call.kwargs["allowed_mentions"].to_dict(), {"parse": []})
+            pages.append(page)
+        result = "\n".join(pages)
+        self.assertIn(r"\*\*00\*\*", result)
+        self.assertLess(result.index("`0`"), result.index("`59`"))
 
     async def test_private_voice_is_scoped_to_the_current_conversation(self):
         user = SimpleNamespace(id=1)
@@ -68,7 +88,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.multiple(
             app, voice_lock=asyncio.Lock(), COMMAND_PREFIX=settings.prefix, preparing_playback=set(),
             preparing_recording={}, last_recorded_channel={}, remote_voice_clients=WeakValueDictionary(),
-            vad_default=False,
+            playback_labels=WeakKeyDictionary(), playback_queues=WeakKeyDictionary(), vad_default=False,
         ))
         author = SimpleNamespace(id=1)
         self.ctx = SimpleNamespace(author=author, bot=SimpleNamespace(user=author, voice_client=None),
@@ -88,6 +108,98 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             cls=app.TranscribingVoiceClient, timeout=config.settings.voice_timeout, ring=False,
         )
         self.assertIn("Connected to this DM call", self.ctx.send.await_args.args[0])
+
+    async def test_discover_filters_private_and_full_channels(self):
+        def channel(channel_id, *, visible, limit=0):
+            return SimpleNamespace(
+                id=channel_id, name=f"Room {channel_id}", members=[object()], user_limit=limit,
+                permissions_for=lambda member: SimpleNamespace(view_channel=visible, connect=True, move_members=False),
+            )
+
+        guild = SimpleNamespace(id=2, name="Example Server", me=object(),
+                                voice_channels=[channel(10, visible=True), channel(11, visible=False),
+                                                channel(12, visible=True, limit=1)])
+        self.ctx.bot.guilds = [guild]
+        await self.invoke_command("discover", server="example server")
+        message = self.ctx.send.await_args.args[0]
+        self.assertIn("1 connected · `>join 2 10`", message)
+        self.assertNotIn("Room 11", message)
+        self.assertNotIn("Room 12", message)
+
+    async def test_favorite_persists_ids_and_join_resolves_renamed_channel(self):
+        guild = Mock(id=2, voice_client=self.voice)
+        guild.name = "Server"
+        channel = Mock(spec=discord.VoiceChannel, id=10, guild=guild, jump_url="https://discord.com/channels/2/10")
+        channel.name = "Old name"
+        guild.get_channel.return_value = channel
+        self.voice.channel = channel
+        self.voice.guild = guild
+        self.ctx.bot.voice_client = self.voice
+        self.ctx.bot.get_guild = Mock(return_value=guild)
+        with TemporaryDirectory() as directory, patch.object(config, "settings",
+                                                               config.Settings(recordings_dir=Path(directory))):
+            await self.invoke_command("favorite", args="add Standup")
+            channel.name = "New name"
+            await self.invoke_command("favorite")
+            self.assertIn("New name", self.ctx.send.await_args.args[0])
+            await self.invoke_command("join", target="@standup")
+            guild.get_channel.assert_called_with(10)
+            self.assertIn(channel.jump_url, self.ctx.send.await_args.args[0])
+            await self.invoke_command("favorite", args="remove standby")
+            self.assertIn("No voice favorite", self.ctx.send.await_args.args[0])
+            await self.invoke_command("favorite", args="remove standup")
+            await self.invoke_command("join", target="@standup")
+            self.assertIn("No voice favorite", self.ctx.send.await_args.args[0])
+
+    async def test_queue_advances_after_skip_and_can_reorder_and_clear(self):
+        self.ctx.bot.voice_client = self.voice
+        self.voice.play.side_effect = lambda *args, **kwargs: setattr(self.voice.is_playing, "return_value", True)
+
+        def stop():
+            self.voice.is_playing.return_value = False
+            self.voice.play.call_args.kwargs["after"](None)
+
+        self.voice.stop.side_effect = stop
+        with patch.object(app, "load_audio_file", return_value=SimpleNamespace()) as load, \
+             patch.object(app, "prepare_playback", new_callable=AsyncMock):
+            await self.invoke_command("queue", args="add first.wav")
+            state = app.playback_queues[self.voice]
+            await state.task
+            await self.invoke_command("queue", args="add second.wav")
+            await self.invoke_command("queue", args="add third.wav")
+            await self.invoke_command("queue", args="move 2 1")
+            await self.invoke_command("skip")
+            await asyncio.sleep(0)
+            await state.task
+            self.assertEqual([call.args[0] for call in load.call_args_list], ["first.wav", "third.wav"])
+            await self.invoke_command("queue", args="clear")
+            self.assertEqual(state.pending, [])
+            self.assertTrue(self.voice.is_playing())
+
+    async def test_record_exclude_dispatches_without_loading_whisper(self):
+        self.ctx.bot.voice_client = self.voice
+        self.voice.recording = SimpleNamespace(excluded={42})
+        with patch.object(app, "prepare_model") as prepare:
+            await self.invoke_command("record", model="exclude <@!42>")
+            self.voice.set_recording_exclusion.assert_called_with(42, True)
+            await self.invoke_command("record", model="include 42")
+            self.voice.set_recording_exclusion.assert_called_with(42, False)
+            await self.invoke_command("record", model="excluded")
+            self.assertIn("`42`", self.ctx.send.await_args.args[0])
+        prepare.assert_not_called()
+
+    async def test_levels_distinguishes_no_packets_silence_and_exclusion(self):
+        users = [SimpleNamespace(id=i, display_name=name) for i, name in enumerate(("Quiet", "Missing", "Excluded"), 1)]
+        self.ctx.bot.voice_client = self.voice
+        self.voice.channel.members = users
+        self.voice.recording = SimpleNamespace(vad=False, excluded={3})
+        now = asyncio.get_running_loop().time()
+        self.voice.level_snapshot.return_value = {1: [(now, bytes(4))]}
+        await self.invoke_command("levels")
+        message = self.ctx.send.await_args.args[0]
+        self.assertIn("peak silence", message)
+        self.assertIn("Missing (`2`): no packets", message)
+        self.assertIn("Excluded (`3`): excluded", message)
 
     async def test_remote_join_tracks_the_destination_for_followup_commands(self):
         guild = Mock(voice_client=None)

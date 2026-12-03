@@ -38,6 +38,7 @@ dependencies = [
     "librosa",
     "soundfile",
     "yt-dlp",
+    "prompt-toolkit>=3.0.43,<4",
 ]
 
 [project.optional-dependencies]
@@ -48,12 +49,11 @@ cuda = [
     "nvidia-cudnn-cu12",
 ]
 # Install a hardware-compatible ROCm build of torch before this extra.
-rocm = ["torch>=2.6", "transformers>=4.57,<5"]
+# 5.1 stops the ASR pipeline from requesting deprecated feature-extractor timestamps.
+rocm = ["torch>=2.6", "transformers>=5.1,<6"]
 dev = [
     "build>=1.2",
     "ruff>=0.6",
-    # setup.py is a shim that defers to setuptools; nothing else needs it.
-    "setuptools>=68",
 ]
 
 [project.scripts]
@@ -74,12 +74,7 @@ include = [
     "/tests",
     "/README.md",
     "/DOCUMENTATION.md",
-    "/requirements.txt",
-    "/Makefile",
-    "/packaging/install-rocm.sh",
-    # Keep the setuptools shim in the sdist so `pip install vcbot-*.tar.gz`
-    # works on tooling that still looks for setup.py before pyproject.toml.
-    "/setup.py",
+    "/packaging",
 ]
 
 [tool.ruff]

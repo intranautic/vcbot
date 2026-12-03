@@ -150,6 +150,7 @@ def normalize_whisper_language(value):
 @dataclass(frozen=True)
 class Settings:
     prefix: str = ">"
+    interactive: bool = False
     reply_delete_after: float = 60
     tts_voice: str = DEFAULT_VOICE
     tts_speed: int | None = None
@@ -251,6 +252,7 @@ def argument_parser():
 
     add("--discord-user-token", "--token", env="DISCORD_USER_TOKEN", dest="token", metavar="TOKEN",
         help="Discord user token; prefer the environment variable to keep it out of process arguments.")
+    parser.add_argument("--interactive", action="store_true", help="Accept bot commands in this terminal.")
     add("--prefix", env="SELFBOT_PREFIX", dest="prefix", type=_prefix,
         help="Chat command prefix (default: >).")
     add("--reply-delete-after", env="SELFBOT_REPLY_DELETE_AFTER", dest="reply_delete_after",

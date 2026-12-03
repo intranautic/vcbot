@@ -47,6 +47,7 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(recording.queued_bytes, accepted * chunk_size)
                 await asyncio.wait_for(recording.finish(), 10)
                 self.assertEqual(recording.queued_bytes, 0)
+                self.assertEqual(recording.wav_only_bytes, chunk_size)
                 self.assertEqual(recording.transcript_path.read_text(), "")
                 self.assertEqual(recording.transcription_errors, 0)
                 self.pool.run.assert_not_called()
@@ -54,6 +55,20 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(wav.getframerate(), 48000)
                     self.assertEqual(wav.getnchannels(), 2)
                     self.assertEqual(wav.readframes(wav.getnframes()), pcm)
+
+    async def test_health_counts_buffered_and_pending_audio_and_reports_wav_errors(self):
+        recording = t.Recording(self.channel, "base")
+        now = recording.started_at + 8
+        speaker = t.Speaker(1, pcm=bytearray(t.PCM_BYTES_PER_SECOND), buffer_started=now - 3)
+        recording.save_chunk(2, bytes(2 * t.PCM_BYTES_PER_SECOND), captured_at=now - 5)
+        recording.audio_error = OSError("Disk full")
+        health = "\n".join(recording.health([speaker], now))
+        self.assertIn("8.0s elapsed", health)
+        self.assertIn("oldest unfinished audio 5.0s old", health)
+        self.assertIn("3.0s awaiting inference", health)
+        self.assertIn("WAV error", health)
+        with self.assertRaises(OSError):
+            await recording.finish()
 
     async def test_busy_speaker_does_not_block_other_speakers_or_reorder_endpoints(self):
         entered = asyncio.Event()
@@ -104,6 +119,28 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([s for s in lines if "(1)" in s], ["User (1): 2 chunks", "User (1): 1 chunks"])
         self.assertIn("User (2): 1 chunks", lines)
         self.assertEqual(t.transcript_tail(17, 2), "\n".join(lines[-2:]))
+
+    async def test_rocm_batches_ready_speakers_with_one_model_lease(self):
+        self.pool.device = whisper_backend.ROCM_DEVICE
+        self.pool.max_streams = 1
+        asr = Mock(sep="")
+        asr.ts_words.side_effect = lambda words: words
+        asr.transcribe_batch.return_value = [[(0, 0.05, " first")], [(0, 0.05, " second")]]
+        self.pool.run.side_effect = lambda _name, operation, inputs: operation(asr, inputs)
+        samples = (3000 * np.sin(np.arange(4800) * 2 * np.pi * 440 / 48000)).astype("<i2")
+        pcm = np.repeat(samples, 2).tobytes()
+        recording = t.Recording(self.channel, "tiny")
+        recording.save_chunk(1, pcm)
+        recording.save_chunk(2, pcm)
+        await asyncio.wait_for(recording.finish(), 5)
+
+        self.pool.run.assert_called_once()
+        asr.transcribe_batch.assert_called_once()
+        self.assertEqual(len(asr.transcribe_batch.call_args.args[0]), 2)
+        self.assertEqual(recording.transcription_errors, 0)
+        self.assertEqual(recording.transcript_path.read_text().splitlines(), [
+            "User (1): first", "User (2): second",
+        ])
 
     async def test_closed_stdout_does_not_stop_transcript_worker(self):
         recording = t.Recording(self.channel, "base")
@@ -501,6 +538,35 @@ class BackpressureTests(unittest.IsolatedAsyncioTestCase):
 
 
 class WhisperBackendTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+
+    def test_rocm_model_configures_miopen_user_db_before_loading_pipeline(self):
+        os.environ.pop("MIOPEN_USER_DB_PATH", None)
+        os.environ.pop("XDG_CONFIG_HOME", None)
+        expected = str(Path.home() / ".config" / "miopen")
+        transformers = Mock()
+
+        def load_pipeline(*args, **kwargs):
+            self.assertEqual(os.environ["MIOPEN_USER_DB_PATH"], expected)
+
+        transformers.pipeline.side_effect = load_pipeline
+        with patch.dict(sys.modules, {"transformers": transformers}):
+            whisper_backend.whisper_load("tiny", whisper_backend.ROCM_DEVICE)
+        transformers.pipeline.assert_called_once()
+
+    def test_miopen_uses_xdg_config_unless_user_db_is_explicit(self):
+        with TemporaryDirectory() as directory:
+            os.environ.pop("MIOPEN_USER_DB_PATH", None)
+            os.environ["XDG_CONFIG_HOME"] = directory
+            whisper_backend._configure_miopen_user_db()
+            self.assertEqual(os.environ["MIOPEN_USER_DB_PATH"], str(Path(directory) / "miopen"))
+
+            custom_dir = str(Path(directory) / "custom")
+            os.environ["MIOPEN_USER_DB_PATH"] = custom_dir
+            whisper_backend._configure_miopen_user_db()
+            self.assertEqual(os.environ["MIOPEN_USER_DB_PATH"], custom_dir)
+
     def test_cpu_threads_split_the_budget_across_streams(self):
         settings = replace(config.Settings(), whisper_workers=32, whisper_streams=8)
         with patch.object(config, "settings", settings):
@@ -613,19 +679,41 @@ class WhisperBackendTests(unittest.TestCase):
 
         audio = np.zeros(48000, dtype=np.float32)
         asr.transcribe_kargs["vad_filter"] = True
-        asr.model.return_value = {"chunks": [{"timestamp": (1.25, 1.5), "text": " hello"}]}
+        asr.model.return_value = [{"chunks": [{"timestamp": (1.25, 1.5), "text": " hello"}]}]
         speech = [{"start": 0, "end": 16000}, {"start": 32000, "end": 48000}]
-        with patch.object(whisper_backend, "get_speech_timestamps", return_value=speech):
+        with patch.object(whisper_backend, "get_speech_timestamps", return_value=speech), \
+             patch.dict(sys.modules, {"torch.utils.data": SimpleNamespace(Dataset=object)}):
             segments = asr.transcribe(audio, init_prompt="prior text")
         self.assertEqual(asr.ts_words(segments), [(2.25, 2.5, " hello")])
         self.assertEqual(asr.segments_end_ts(segments), [2.5])
         args, kwargs = asr.model.call_args
-        self.assertEqual(args[0].size, 32000)
+        self.assertEqual(len(args[0]), 1)
+        self.assertEqual(args[0][0].size, 32000)
         self.assertIsNone(kwargs["generate_kwargs"]["language"])
         prompt_ids = asr.model.tokenizer.get_prompt_ids
         prompt_ids.assert_called_once_with("prior text", return_tensors="pt")
         prompt_ids.return_value.to.assert_called_once_with("cuda:0")
         self.assertEqual(kwargs["return_timestamps"], "word")
+
+    def test_rocm_batches_matching_prompts_and_retries_smaller_after_oom(self):
+        asr = object.__new__(whisper_backend.RocmWhisperASR)
+        asr.english_only = False
+        batches = []
+
+        def inference(dataset, *, batch_size, generate_kwargs, **_):
+            ids = [int(dataset[i][0]) for i in range(len(dataset))]
+            batches.append((ids, generate_kwargs["language"]))
+            self.assertEqual(batch_size, len(ids))
+            if batch_size > 1:
+                raise RuntimeError("GPU out of memory")
+            return [{"chunks": [{"timestamp": (0.0, 0.5), "text": str(ids[0])}]}]
+
+        asr.model = inference
+        requests = [(np.array([i]), "", language, False) for i, language in enumerate(("en", "es", "en"))]
+        with patch.dict(sys.modules, {"torch.utils.data": SimpleNamespace(Dataset=object)}):
+            result = asr.transcribe_batch(requests)
+        self.assertEqual(batches, [([0, 2], "en"), ([0], "en"), ([2], "en"), ([1], "es")])
+        self.assertEqual(result, [[(0, 0.5, str(i))] for i in range(3)])
 
 
 class LoggingTests(unittest.TestCase):

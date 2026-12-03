@@ -1,0 +1,223 @@
+import asyncio
+import io
+import unittest
+from contextlib import redirect_stdout
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from weakref import WeakValueDictionary
+
+import discord
+from prompt_toolkit.input import create_pipe_input
+from prompt_toolkit.output import DummyOutput
+
+from vcbot import main as app, terminal
+
+
+class TerminalTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.bot = app.SelfBot(
+            command_prefix=app.command_prefix, help_command=app.EphemeralHelpCommand(), user_bot=True,
+        )
+        await self.enterAsyncContext(self.bot)
+        self.bot._connection.user = SimpleNamespace(id=1, display_name="Owner", voice=None)
+        self.bot._ready.set()
+        for name in ("ping", "join", "vc_active", "log", "list", "discover", "stats", "record"):
+            self.bot.add_command(app.bot.get_command(name).copy())
+        self.console = terminal.Terminal(self.bot, ">")
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.send_message = self.enterContext(patch.object(self.bot.http, "send_message", new_callable=AsyncMock))
+        self.enterContext(patch.multiple(app, COMMAND_PREFIX=">", remote_voice_clients=WeakValueDictionary()))
+
+    async def asyncTearDown(self):
+        self.send_message.assert_not_awaited()
+
+    async def test_real_help_and_log_commands_write_locally(self):
+        await self.console.execute("help")
+        await self.console.execute(">ping")
+        transcript = "transcript " * 210 + "\x1b[2J"
+        with patch.object(app, "transcript_tail", return_value=transcript) as tail:
+            await self.console.execute("log 12")
+        self.assertIn("Pong!", self.output.getvalue())
+        self.assertIn("Show the Discord gateway latency", self.output.getvalue())
+        self.assertIn(transcript.removesuffix("\x1b[2J"), self.output.getvalue())
+        self.assertNotIn("\x1b", self.output.getvalue())
+        tail.assert_called_once_with(0, 12, None)
+
+    async def test_prefix_that_overlaps_command_name(self):
+        self.console.prefix = "p"
+        with patch.object(app, "COMMAND_PREFIX", "p"):
+            await self.console.execute("ping")
+            await self.console.execute("pping")
+        self.assertEqual(self.output.getvalue().count("Pong!"), 2)
+
+    async def test_list_selects_dms_or_servers_by_argument_without_a_chat(self):
+        dm = MagicMock(id=44)
+        dm.__str__.return_value = "Direct Message with Alice"
+        group = MagicMock(id=45)
+        group.__str__.return_value = "Study Group"
+        guild = MagicMock(id=72)
+        guild.__str__.return_value = "My Server"
+        self.bot._connection._guilds[guild.id] = guild
+        with patch.object(self.bot, "fetch_private_channels", new=AsyncMock(return_value=[dm, group])) as fetch:
+            await self.console.execute("list")
+            await self.console.execute("list channels")
+            await self.console.execute("list servers")
+            fetch.assert_not_awaited()
+            await self.console.execute(">list DMs")
+        fetch.assert_awaited_once_with()
+        output = self.output.getvalue()
+        self.assertEqual(output.count("Usage:"), 2)
+        self.assertIn("My Server — `72`", output)
+        self.assertIn("Direct Message with Alice — `44`", output)
+        self.assertIn("Study Group — `45`", output)
+
+    async def test_terminal_join_routes_followup_commands_without_a_chat(self):
+        guild = Mock(id=2, voice_client=None)
+        channel = Mock(spec=discord.VoiceChannel, id=3, guild=guild, jump_url="https://discord.com/channels/2/3")
+        voice = Mock(guild=guild, channel=channel, recording=None, finishing=None)
+        voice.is_playing.return_value = voice.is_paused.return_value = False
+        guild.get_channel.return_value = channel
+
+        async def connect(**kwargs):
+            guild.voice_client = voice
+            return voice
+
+        channel.connect = AsyncMock(side_effect=connect)
+        with patch.object(self.bot, "get_guild", return_value=guild):
+            await self.console.execute("join https://discord.com/channels/2/3")
+            await self.console.execute("vc_active")
+        self.assertIs(app.remote_voice_clients[0], voice)
+        self.assertIn("Connected to <https://discord.com/channels/2/3>", self.output.getvalue())
+        self.assertIn("Connected · Remote join", self.output.getvalue())
+
+    async def test_recording_controls_run_locally_without_a_selected_chat(self):
+        guild = Mock()
+        voice = Mock(guild=guild)
+        guild.voice_client = voice
+        voice.recording.excluded = {42}
+        voice.recording.health.return_value = ["Live recording health"]
+        voice.speakers = {}
+        app.remote_voice_clients[0] = voice
+        await self.console.execute("stats")
+        await self.console.execute("record excluded")
+        await self.console.execute("record include 42")
+        self.assertIn("Live recording health", self.output.getvalue())
+        self.assertIn("Excluded from this recording", self.output.getvalue())
+        voice.set_recording_exclusion.assert_called_once_with(42, False)
+
+    async def test_select_uncached_group_call_then_join(self):
+        channel = Mock(spec=discord.GroupChannel, id=44, guild=None, connect=AsyncMock())
+        with patch.object(self.bot, "fetch_channel", new=AsyncMock(return_value=channel)) as fetch:
+            await self.console.execute(":use https://discord.com/channels/@me/44")
+            await self.console.execute("join")
+            await self.console.execute(":use https://discord.com/channels/99/44")
+        fetch.assert_awaited_with(44)
+        channel.connect.assert_awaited_once()
+        self.assertFalse(channel.connect.await_args.kwargs["ring"])
+        self.assertIs(self.console.channel, channel)
+        self.assertIn("matches the link", self.output.getvalue())
+        await self.console.execute(":use clear")
+        self.assertIs(self.console.channel, terminal.NO_CHANNEL)
+
+    async def test_browse_guild_categories_and_join_a_named_voice_channel(self):
+        guild = SimpleNamespace(id=72, name="My Server", me=self.bot.user, voice_client=None)
+        guild.categories = [SimpleNamespace(id=73, name="Team Calls"), SimpleNamespace(id=74, name="Private")]
+        lobby = Mock(spec=discord.VoiceChannel, id=75, guild=guild, category_id=None, user_limit=0, members=[])
+        team = Mock(spec=discord.VoiceChannel, id=76, guild=guild, category_id=73, user_limit=0, members=[])
+        hidden = Mock(spec=discord.VoiceChannel, id=77, guild=guild, category_id=74, user_limit=0, members=[])
+        lobby.name, team.name, hidden.name = "Lobby", "Daily Sync", "Hidden Voice"
+        for channel in (lobby, team, hidden):
+            channel.permissions_for.return_value = discord.Permissions(view_channel=channel is not hidden, connect=True)
+        guild.voice_channels = [lobby, team, hidden]
+        guild.get_channel = {channel.id: channel for channel in guild.voice_channels}.get
+        self.bot._connection._guilds[guild.id] = guild
+        voice = Mock(guild=guild, channel=team, recording=None, finishing=None)
+        voice.is_paused.return_value = voice.is_playing.return_value = False
+
+        async def connect(**kwargs):
+            guild.voice_client = voice
+            return voice
+
+        team.connect = AsyncMock(side_effect=connect)
+        team.mention = "<#76>"
+        for line in (":ls", ":cd guilds", ":ls", ":cd My Server", ":ls", ":cd Team Calls",
+                     ":pwd", ":ls", ">join Daily Sync", "vc_active", ":cd ..", ":pwd"):
+            await self.console.execute(line)
+
+        output = self.output.getvalue()
+        self.assertIn("guilds/", output)
+        self.assertIn("dms/", output)
+        self.assertIn("Team Calls/  [73]", output)
+        self.assertIn("Lobby  [75]  (>join 75)", output)
+        self.assertIn("/guilds/My Server/Team Calls", output)
+        self.assertIn("Daily Sync  [76]  (>join 76)", output)
+        self.assertIn("Connected to <#76>", output)
+        self.assertNotIn("Hidden Voice", output)
+        self.assertNotIn("Private/", output)
+        self.assertIs(self.console.channel, team)
+        self.assertEqual(self.console.tree.path, "/guilds/My Server")
+        team.connect.assert_awaited_once()
+
+    async def test_browse_uncached_dms_and_join_by_path_or_id_without_ringing(self):
+        recipient = SimpleNamespace(display_name="Alice")
+        dm = Mock(spec=discord.DMChannel, id=44, guild=None, recipient=recipient, connect=AsyncMock())
+        group = MagicMock(spec=discord.GroupChannel, id=45, guild=None, connect=AsyncMock())
+        group.__str__.return_value = "Alice"
+        with patch.object(self.bot, "fetch_private_channels", new=AsyncMock(return_value=[dm, group])) as fetch:
+            for line in (":cd /dms", ":ls", ">join Alice", ">join 44", ":cd /", ":ls /dms", "join /dms/45"):
+                await self.console.execute(line)
+        output = self.output.getvalue()
+        self.assertIn("Alice  [44]  (>join 44)", output)
+        self.assertIn("Alice  [45]  (>join 45)", output)
+        self.assertIn("Alice  [45]  (>join /dms/45)", output)
+        self.assertIn("ambiguous", output)
+        self.assertIs(self.console.channel, group)
+        self.assertEqual(fetch.await_count, 2)
+        for channel in (dm, group):
+            channel.connect.assert_awaited_once()
+            self.assertFalse(channel.connect.await_args.kwargs["ring"])
+
+    async def test_prompt_accepts_input_and_exits(self):
+        with create_pipe_input() as pipe:
+            session = terminal.PromptSession(input=pipe, output=DummyOutput())
+            pipe.send_text("ping\n:quit\n")
+            with patch.object(terminal, "PromptSession", return_value=session):
+                await asyncio.wait_for(self.console.run(), timeout=5)
+        self.assertIn("Pong!", self.output.getvalue())
+
+    async def test_end_of_input_exits_without_invoking_a_command(self):
+        session = Mock(prompt_async=AsyncMock(side_effect=EOFError))
+        with patch.object(terminal, "PromptSession", return_value=session), \
+             patch.object(self.bot, "invoke", new_callable=AsyncMock) as invoke:
+            await self.console.run()
+        invoke.assert_not_awaited()
+
+
+class TerminalLifecycleTests(unittest.IsolatedAsyncioTestCase):
+    async def test_shutdown_closes_gateway_and_waits_for_recordings(self):
+        bot = AsyncMock()
+        gateway_started = asyncio.Event()
+
+        async def start(token):
+            gateway_started.set()
+            await asyncio.Future()
+
+        bot.start.side_effect = start
+        with patch.object(terminal.Terminal, "run", side_effect=gateway_started.wait), \
+             patch.object(terminal, "wait_for_recordings", new_callable=AsyncMock) as drain:
+            await asyncio.wait_for(terminal.run_terminal(bot, "test-token", ">"), timeout=5)
+        bot.start.assert_awaited_once_with("test-token")
+        bot.close.assert_awaited_once()
+        drain.assert_awaited_once()
+
+    async def test_login_failure_closes_client_and_surfaces_the_error(self):
+        bot = AsyncMock()
+        bot.start.side_effect = discord.LoginFailure("invalid token")
+
+        async def wait_for_input():
+            await asyncio.Future()
+
+        with patch.object(terminal.Terminal, "run", side_effect=wait_for_input), \
+             self.assertRaisesRegex(discord.LoginFailure, "invalid token"):
+            await asyncio.wait_for(terminal.run_terminal(bot, "test-token", ">"), timeout=5)
+        bot.close.assert_awaited_once()

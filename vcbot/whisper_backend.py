@@ -5,7 +5,9 @@ import logging
 import os
 import subprocess
 import sys
+from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, files
+from pathlib import Path
 from types import SimpleNamespace
 
 import ctranslate2
@@ -41,6 +43,7 @@ WHISPER_VRAM_GIB = {"tiny": 1, "base": 1, "small": 1, "medium": 2, "large": 3, "
 # Conservative estimates for the PyTorch models and their inference buffers.
 ROCM_VRAM_GIB = {"tiny": 1, "base": 1, "small": 2, "medium": 5, "large": 10, "turbo": 6}
 ROCM_DEVICE = "rocm:0"
+ROCM_BATCH_SIZE = 4
 TORCH_DEVICE = "cuda:0"  # PyTorch exposes AMD HIP devices through torch.cuda.
 
 
@@ -169,7 +172,15 @@ def cuda_memory_budget():
     return budget
 
 
+def _configure_miopen_user_db():
+    config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
+    if not config_home.is_absolute():
+        config_home = Path.home() / ".config"
+    os.environ.setdefault("MIOPEN_USER_DB_PATH", str(config_home / "miopen"))
+
+
 def rocm_memory_budget():
+    _configure_miopen_user_db()
     try:
         import torch
     except ModuleNotFoundError as error:
@@ -399,6 +410,7 @@ class RocmWhisperASR(ASRBase):
     sep = ""  # The Whisper tokenizer preserves spaces in each word.
 
     def load_model(self, modelsize=None, cache_dir=None, model_dir=None):
+        _configure_miopen_user_db()
         from transformers import pipeline
 
         checkpoint = {"large-v1": "large", "large": "large-v3", "turbo": "large-v3-turbo"}.get(modelsize, modelsize)
@@ -412,24 +424,73 @@ class RocmWhisperASR(ASRBase):
         )
 
     def transcribe(self, audio, init_prompt=""):
+        return self.transcribe_batch([
+            (audio, init_prompt, self.original_language, self.transcribe_kargs.get("vad_filter")),
+        ])[0]
+
+    @staticmethod
+    def _prepare_audio(audio, vad):
         timestamps = None
-        if self.transcribe_kargs.get("vad_filter"):
+        if vad:
             speech = get_speech_timestamps(audio)
             if not speech:
-                return []
+                return None, None
             sample_rate = OnlineASRProcessor.SAMPLING_RATE
             (audio,), _ = collect_chunks(audio, speech, sampling_rate=sample_rate)
             timestamps = SpeechTimestampsMap(speech, sample_rate)
+        return audio, timestamps
+
+    def transcribe_batch(self, requests):
+        results = [[] for _ in requests]
+        groups = defaultdict(list)
+        for index, (audio, prompt, language, vad) in enumerate(requests):
+            audio, timestamps = self._prepare_audio(audio, vad)
+            if audio is not None:
+                # The pipeline shares generation options across a mini-batch.
+                groups[None if self.english_only else language, prompt].append((index, audio, timestamps))
+        for (language, prompt), entries in groups.items():
+            for index, words in self._infer_group(entries, language, prompt):
+                results[index] = words
+        return results
+
+    def _infer_group(self, entries, language, prompt):
+        from torch.utils.data import Dataset
+
+        class AudioDataset(Dataset):
+            def __len__(self):
+                return len(entries)
+
+            def __getitem__(self, index):
+                return entries[index][1]
 
         options = {"num_beams": 1, "do_sample": False}
         if not self.english_only:
-            options["language"] = self.original_language
+            options["language"] = language
             options["task"] = "transcribe"
-        if init_prompt:
-            prompt_ids = self.model.tokenizer.get_prompt_ids(init_prompt, return_tensors="pt")
+        if prompt:
+            prompt_ids = self.model.tokenizer.get_prompt_ids(prompt, return_tensors="pt")
             options["prompt_ids"] = prompt_ids.to(TORCH_DEVICE)
-        result = self.model(audio, return_timestamps="word", generate_kwargs=options)
+        try:
+            outputs = list(self.model(
+                AudioDataset(), batch_size=len(entries), num_workers=0,
+                return_timestamps="word", generate_kwargs=options,
+            ))
+        except RuntimeError as error:
+            if len(entries) == 1 or "out of memory" not in str(error).lower():
+                raise
+        else:
+            return [
+                (index, self._restore_words(result, timestamps))
+                for (index, _, timestamps), result in zip(entries, outputs, strict=True)
+            ]
+        # Retry after the failed inference's traceback has released its tensors.
+        middle = len(entries) // 2
+        return self._infer_group(entries[:middle], language, prompt) + self._infer_group(
+            entries[middle:], language, prompt,
+        )
 
+    @staticmethod
+    def _restore_words(result, timestamps):
         words = []
         for item in result["chunks"]:
             start, end = item["timestamp"]
@@ -481,11 +542,7 @@ class StreamingTranscriber:
         self._online = OnlineASRProcessor(self._unbound)
 
     def push(self, asr, audio):
-        output = []
-        # Upstream normally trims confirmed segments around 15 seconds.
-        # Bound the window even when it cannot find an agreed segment.
-        if self._online.buffered_samples + audio.size > self._max_samples:
-            output.append(self.finish())
+        prefix = self._append(audio)
         previous_language = getattr(asr, "original_language", None)
         asr.original_language = None if self.language == "auto" else self.language
         kargs = asr.transcribe_kargs
@@ -494,8 +551,7 @@ class StreamingTranscriber:
         kargs["vad_filter"] = self.vad
         self._online.asr = asr
         try:
-            self._online.insert_audio_chunk(audio)
-            output.append(self._online.process_iter()[2])
+            return prefix + self._online.process_iter()[2]
         finally:
             self._online.asr = self._unbound
             asr.original_language = previous_language
@@ -503,7 +559,36 @@ class StreamingTranscriber:
                 kargs["vad_filter"] = previous_vad
             else:
                 kargs.pop("vad_filter", None)
-        return "".join(output)
+
+    @staticmethod
+    def push_batch(asr, inputs):
+        texts = ["" for _ in inputs]
+        requests = []
+        pending = []
+        prepared = []
+        try:
+            for index, (stream, audio) in enumerate(inputs):
+                texts[index] = stream._append(audio)
+                online = stream._online
+                online.asr = asr
+                pending.append(online)
+                request = online.prepare_iteration()
+                if request is not None:
+                    language = None if stream.language == "auto" else stream.language
+                    requests.append((*request, language, stream.vad))
+                    prepared.append((index, online))
+            for (index, online), result in zip(prepared, asr.transcribe_batch(requests), strict=True):
+                texts[index] += online.commit_iteration(result)[2]
+        finally:
+            for online in pending:
+                online.asr = StreamingTranscriber._unbound
+        return texts
+
+    def _append(self, audio):
+        # Bound the retained window even when the processor has no agreed segment.
+        prefix = self.finish() if self._online.buffered_samples + audio.size > self._max_samples else ""
+        self._online.insert_audio_chunk(audio)
+        return prefix
 
     def finish(self):
         text = self._online.finish()[2]

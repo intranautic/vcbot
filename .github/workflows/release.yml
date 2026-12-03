@@ -51,14 +51,19 @@ jobs:
           }
 
       - name: Build
-        run: make build-rocm
+        run: |
+          uv build
+          python3 packaging/bundle_rocm.py dist/*.whl
 
       - name: Smoke test the wheel
         run: |
-          uv venv .build-venv --python 3.13
-          uv pip install --python .build-venv/bin/python --no-deps dist/*.whl
-          .build-venv/bin/vcbot --version
-          .build-venv/bin/vcbot --help > /dev/null
+          scratch=$(mktemp -d)
+          uv venv "$scratch/env" --python 3.13
+          uv pip install --python "$scratch/env/bin/python" dist/*.whl
+          cd "$scratch"
+          env/bin/vcbot --version
+          env/bin/vcbot --help > /dev/null
+          env/bin/python -m vcbot --help > /dev/null
 
       - name: Publish the GitHub release
         env:

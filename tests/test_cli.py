@@ -48,3 +48,19 @@ class CliTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 2)
         self.assertIn("--whisper-model must be one of: tiny", output.getvalue())
         run.assert_not_called()
+
+    def test_interactive_requires_a_terminal(self):
+        run = self.mock_application()
+        with patch("sys.stdin.isatty", return_value=False), redirect_stderr(io.StringIO()) as output, \
+             self.assertRaises(SystemExit) as error:
+            cli.main(["--token", "test-token", "--interactive"])
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("--interactive requires a terminal", output.getvalue())
+        run.assert_not_called()
+
+    def test_interactive_is_enabled_for_terminal_launch(self):
+        run = self.mock_application()
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True):
+            cli.main(["--token", "test-token", "--whisper-model", "tiny", "--interactive"])
+        self.assertTrue(config.settings.interactive)
+        run.assert_called_once_with("test-token")
