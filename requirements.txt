@@ -14,7 +14,3 @@ librosa
 soundfile
 yt-dlp
 
-# CUDA wheel set ("cuda" extra). Adds ~2 GB; omit for CPU-only transcription.
-cuda-bindings>=12.8,<14
-nvidia-cublas-cu12
-nvidia-cudnn-cu12

@@ -33,9 +33,10 @@ from .speech import (
 from .transcription import (
     TranscribingVoiceClient,
     prepare_model,
+    recording_models,
     transcript_tail,
 )
-from .whisper_backend import WhisperBackendError, _SkipWhisperChunkLog, available_models
+from .whisper_backend import WhisperBackendError, _SkipWhisperChunkLog, gpu_status
 
 logger = logging.getLogger(__name__)
 
@@ -446,6 +447,13 @@ async def diagnostics(ctx: commands.Context):
 
 
 @bot.command()
+async def gpu(ctx: commands.Context):
+    """Check local Whisper GPU acceleration without loading a model."""
+    status = await asyncio.to_thread(gpu_status)
+    await ctx.send(status, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command()
 async def vc_list(ctx: commands.Context):
     """List connected users and their mute and deafen status."""
     channel = ctx.channel
@@ -670,7 +678,7 @@ async def skip(ctx: commands.Context):
 @bot.command()
 async def models(ctx: commands.Context):
     """List the model names accepted by >record."""
-    names = available_models()
+    names = await asyncio.to_thread(recording_models)
     if not names:
         await ctx.send("No Whisper models are available.")
         return

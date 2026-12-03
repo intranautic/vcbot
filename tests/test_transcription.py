@@ -3,6 +3,7 @@ import contextlib
 import io
 import logging
 import os
+import sys
 import threading
 import unittest
 import wave
@@ -15,8 +16,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import discord
 import numpy as np
 
-from . import config, transcription as t, whisper_backend
-from .vendor.whisper_streaming.whisper_online import (
+from vcbot import config, transcription as t, whisper_backend
+from vcbot.vendor.whisper_streaming.whisper_online import (
     ASRBase,
     FasterWhisperASR,
     HypothesisBuffer,
@@ -564,10 +565,72 @@ class WhisperBackendTests(unittest.TestCase):
         self.assertTrue(kwargs["word_timestamps"])
         self.assertEqual(kwargs["language"], "en")
 
+    def test_auto_selects_rocm_when_cuda_is_unavailable(self):
+        settings = replace(config.Settings(), whisper_backend="auto")
+        budget = Mock(device=whisper_backend.ROCM_DEVICE)
+        with patch.object(config, "settings", settings), \
+             patch.object(whisper_backend, "cuda_memory_budget", return_value=None), \
+             patch.object(whisper_backend, "rocm_memory_budget", return_value=budget):
+            self.assertIs(whisper_backend.gpu_memory_budget(), budget)
+            self.assertEqual(t.stream_limit(budget), 1)
+
+    def test_gpu_status_checks_both_backends_even_when_cpu_is_configured(self):
+        settings = replace(config.Settings(), whisper_backend="cpu")
+        torch = Mock(version=SimpleNamespace(hip="7.2"))
+        torch.cuda.mem_get_info.return_value = (50, 100)
+        torch.cuda.memory_stats.return_value = {}
+        torch.cuda.get_device_name.return_value = "AMD Radeon"
+        transformers = Mock()
+        with patch.object(config, "settings", settings), \
+             patch.object(whisper_backend.ctranslate2, "get_cuda_device_count", return_value=0), \
+             patch.object(whisper_backend, "_check_rocm_kernels") as check, \
+             patch.dict(sys.modules, {"torch": torch, "transformers": transformers}):
+            status = whisper_backend.gpu_status()
+        self.assertIn("Configured backend: `cpu`", status)
+        self.assertIn("CUDA (CTranslate2):** unavailable", status)
+        self.assertIn("ROCm (PyTorch):** available — AMD Radeon", status)
+        check.assert_called_once_with()
+        transformers.pipeline.assert_not_called()
+
+    def test_gpu_status_reports_rocm_kernel_crash(self):
+        torch = Mock(version=SimpleNamespace(hip="7.2"))
+        result = SimpleNamespace(returncode=-11, stderr="")
+        with patch.object(whisper_backend.ctranslate2, "get_cuda_device_count", return_value=0), \
+             patch.object(whisper_backend.subprocess, "run", return_value=result) as run, \
+             patch.dict(sys.modules, {"torch": torch, "transformers": Mock()}):
+            status = whisper_backend.gpu_status()
+        self.assertIn("ROCm (PyTorch):** unavailable — ROCm FP16 test failed: process crashed (signal 11)", status)
+        self.assertEqual(run.call_args.args[0][0], sys.executable)
+        torch.cuda.mem_get_info.assert_not_called()
+
+    def test_rocm_streaming_restores_word_timestamps_after_vad(self):
+        transformers = Mock()
+        with patch.dict(sys.modules, {"transformers": transformers}):
+            asr = whisper_backend.whisper_load("tiny", whisper_backend.ROCM_DEVICE, language="auto")
+        self.assertEqual(transformers.pipeline.call_args.kwargs["model"], "openai/whisper-tiny")
+        self.assertEqual(transformers.pipeline.call_args.kwargs["device"], "cuda:0")
+        self.assertEqual(transformers.pipeline.call_args.kwargs["dtype"], "float16")
+
+        audio = np.zeros(48000, dtype=np.float32)
+        asr.transcribe_kargs["vad_filter"] = True
+        asr.model.return_value = {"chunks": [{"timestamp": (1.25, 1.5), "text": " hello"}]}
+        speech = [{"start": 0, "end": 16000}, {"start": 32000, "end": 48000}]
+        with patch.object(whisper_backend, "get_speech_timestamps", return_value=speech):
+            segments = asr.transcribe(audio, init_prompt="prior text")
+        self.assertEqual(asr.ts_words(segments), [(2.25, 2.5, " hello")])
+        self.assertEqual(asr.segments_end_ts(segments), [2.5])
+        args, kwargs = asr.model.call_args
+        self.assertEqual(args[0].size, 32000)
+        self.assertIsNone(kwargs["generate_kwargs"]["language"])
+        prompt_ids = asr.model.tokenizer.get_prompt_ids
+        prompt_ids.assert_called_once_with("prior text", return_tensors="pt")
+        prompt_ids.return_value.to.assert_called_once_with("cuda:0")
+        self.assertEqual(kwargs["return_timestamps"], "word")
+
 
 class LoggingTests(unittest.TestCase):
     def test_chunk_duration_info_log_is_filtered(self):
-        from .whisper_backend import _SkipWhisperChunkLog
+        from vcbot.whisper_backend import _SkipWhisperChunkLog
 
         chunk = logging.LogRecord(
             "faster_whisper", logging.INFO, __file__, 1,

@@ -30,6 +30,39 @@ On Windows, install the same wheel set with
 `.venv\Scripts\pip install -e ".[cuda]"`, or make the CUDA and cuDNN DLLs
 available on `PATH`.
 
+For AMD GPU transcription on Linux x86-64, `make install-rocm` creates
+`.venv-rocm` and installs ROCm PyTorch and the Transformers Whisper backend:
+
+```sh
+make install-rocm
+.venv-rocm/bin/vcbot --whisper-backend rocm
+```
+
+The default PyTorch wheel index is ROCm 7.2. Set `ROCM_INDEX_URL` if your GPU
+requires a different [PyTorch ROCm wheel index](https://pytorch.org/get-started/locally/).
+If your distribution already provides a working ROCm PyTorch, you can use it
+instead of downloading a wheel:
+
+```sh
+ROCM_SYSTEM_PYTHON=/usr/bin/python3 make install-rocm
+.venv-rocm-system/bin/vcbot --whisper-backend rocm
+```
+
+Use the `vcbot` executable printed by the installer so the bot runs with the
+same Python environment as ROCm PyTorch. The installer checks FP16 GPU
+execution when a GPU is visible.
+For manual installs, install a compatible ROCm build of PyTorch before
+installing the `.[rocm]` extra in the same environment.
+
+Run `>gpu` in Discord to check whether the installed CUDA and ROCm backends
+can use a GPU. This check does not download models or require a voice connection.
+
+On Linux x86-64, you can also extract the `vcbot-<version>-rocm-linux-x86_64.zip`
+from a GitHub release and run `sh install-rocm.sh` in the extracted directory.
+The installer needs `uv` and creates `.venv-rocm` with Python 3.13, ROCm 7.2
+PyTorch, and the packaged vcbot wheel. It accepts the same `ROCM_INDEX_URL`
+and `ROCM_SYSTEM_PYTHON` settings as `make install-rocm`.
+
 Set `DISCORD_USER_TOKEN` in the environment and run `vcbot`. From a checkout that
 is not installed, `python -m vcbot` is equivalent.
 Keep the token out of source files and shell history. This program signs in
@@ -59,10 +92,10 @@ vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 | `--whisper-model` | `WHISPER_MODEL` | `turbo` |
 | `--whisper-language` (`--whisper-lang`) | `WHISPER_LANGUAGE` | `en`; `auto` detects the language on every chunk |
 | `--whisper-vad` / `--no-whisper-vad` | `WHISPER_VAD=1` | Off; runs Silero VAD on each chunk to drop non-speech |
-| `--whisper-backend` (`--whisper-device`) | `WHISPER_BACKEND` | `auto` (CUDA if visible, otherwise CPU); also accepts `cpu` and `cuda` |
-| `--whisper-streams` | `WHISPER_STREAMS` | 2 on CPU or 4 on CUDA |
+| `--whisper-backend` (`--whisper-device`) | `WHISPER_BACKEND` | `auto` (CUDA, then ROCm, then CPU); also accepts `cpu`, `cuda`, and `rocm` |
+| `--whisper-streams` | `WHISPER_STREAMS` | 2 on CPU, 4 on CUDA, or 1 on ROCm |
 | `--whisper-workers` | `WHISPER_WORKERS` | Available logical CPUs, capped at 32 by default |
-| `--whisper-vram-percent` | `WHISPER_VRAM_PERCENT` | 75% (CUDA only) |
+| `--whisper-vram-percent` | `WHISPER_VRAM_PERCENT` | 75% on CUDA and ROCm |
 | `--whisper-chunk-seconds` | `WHISPER_CHUNK_SECONDS` | 2 seconds (1–10) |
 | `--whisper-pause-seconds` | `WHISPER_PAUSE_SECONDS` | 1 second |
 | `--debug` / `--no-debug` | `SELFBOT_DEBUG=1` | Off |
@@ -81,6 +114,7 @@ other users can invoke `@mention >tts ...`.
 | `>vc_active` | Show which voice session this conversation controls, including connection, playback, and recording status. |
 | `>vc_list` | List who is connected and whether each person is muted or deafened. Uses the current voice channel's chat, your connected channel in the server, or the active DM/group call. |
 | `>diagnostics` | Check gateway and voice connectivity, local tools, and recording packet and queue counts. |
+| `>gpu` | Check CUDA and ROCm acceleration for Whisper and show the configured backend. |
 | `>tts [options] <text>` | Speak text in the active call. |
 | `>voices [query]` | List or filter installed voices and variants. |
 | `>play <url or path>` | Play a public YouTube or SoundCloud link, or an audio file on the machine running the bot. Links use yt-dlp and FFmpeg. |
@@ -128,17 +162,19 @@ WhisperStreaming runs a separate online processor for each speaker. During
 continuous speech it receives audio about every two seconds by default, confirms words
 that agree across successive passes, and trims completed segments to keep the
 working audio window short. A pause, speaker disconnect, or recording stop
-flushes any remaining words. WhisperStreaming uses faster-whisper and
-CTranslate2 as its local inference engine on CPU and CUDA.
+flushes any remaining words. WhisperStreaming uses faster-whisper with
+CTranslate2 on CPU and NVIDIA CUDA, and Transformers with PyTorch on AMD ROCm.
+If `auto` detects a CUDA setup error and ROCm is unavailable, it reports the CUDA
+error. Use `--whisper-backend cpu` to select CPU explicitly.
 
 Use `>record base` for a lighter model, especially on CPU. Model selection
 follows the command argument, then the configured default (`turbo`). The
-first use of a model may download its CTranslate2 weights from Hugging Face;
-previous OpenAI Whisper `.pt` files are not used. `WHISPER_STREAMS` caps the
-total number of loaded or loading Whisper instances across all calls and
-model names in the process. The default is 2 on CPU or 4 on CUDA. Set it
-to 1 if RAM or VRAM is limited. Idle instances are reused or evicted if
-another model needs their slot.
+first use of a model may download weights from Hugging Face. `>models` lists
+the names for the selected backend; distilled models are only available with
+faster-whisper. `WHISPER_STREAMS` caps the total number of loaded or loading
+Whisper instances across all calls and model names in the process. The default
+is 2 on CPU, 4 on CUDA, or 1 on ROCm. Set the limit to 1 if RAM or VRAM is
+limited. Idle instances are reused or evicted if another model needs their slot.
 
 Whisper detects the spoken language separately on every chunk unless one is
 given. Set `--whisper-language es` (or `WHISPER_LANGUAGE`) to make that the
@@ -158,7 +194,7 @@ downloads a Torch model, while this bot already splits audio per speaker and
 flushes on pauses. VAD state appears in `>vc_active` and `>diagnostics`.
 
 The transcription worker pool is sized separately, using the logical CPUs
-available to the process (at least 1 and at most 32). On CUDA, model
+available to the process (at least 1 and at most 32). On CUDA and ROCm, model
 admission also targets 75% of total GPU memory by default. Set
 `WHISPER_VRAM_PERCENT` to a whole number from 1 to 100 to change that target.
 The check accounts for other GPU usage and reserves an estimated inference
@@ -188,11 +224,15 @@ and `python -m vcbot` runs the same entry point; the version lives in
 
 ```sh
 make build      # dist/vcbot-<version>.tar.gz and dist/vcbot-<version>-py3-none-any.whl
+make build-rocm # also builds dist/vcbot-<version>-rocm-linux-x86_64.zip
 make check      # build, install the wheel in a scratch venv, run --version and --help
 ```
 
-`make test` runs the unit tests with `unittest`; `make lint` runs ruff over the
-package, with the vendored WhisperStreaming code excluded.
+`make test` discovers the offline `unittest` suite in `tests/`. It covers
+configuration and CLI startup, Discord commands and voice receive, speech and
+media playback, recording, and Whisper inference and model pooling. It does not
+require a Discord token, remote media, external audio tools, or a GPU.
+`make lint` checks the package and tests with ruff, excluding vendored code.
 
 `setup.py` is a shim for tooling that still expects one: it reads every field
 back out of `pyproject.toml` at build time, so it cannot drift. `pyproject.toml`
@@ -202,13 +242,12 @@ remains authoritative and hatchling remains the build backend.
 
 `.github/workflows/ci.yml` runs on every push to `master` and on pull requests:
 
-- **lint** — ruff over `vcbot/` and `setup.py`.
+- **lint** — ruff over `vcbot/`, `tests/`, and `setup.py`.
 - **test** — the unit tests, the console script and `python -m vcbot` on Python
   3.11, 3.12 and 3.13.
-- **package** — builds the sdist and wheel, installs each into a throwaway
-  environment, then checks the wheel layout (no tests, vendored `LICENSE`
-  present, `vcbot = vcbot.cli:main`) and that `setup.py` reports the same name
-  and version as the package.
+- **package** — builds the sdist, wheel and ROCm installer bundle. It installs
+  the sdist and wheel into throwaway environments, checks the wheel layout
+  and ROCm bundle, and verifies that `setup.py` agrees with the package metadata.
 
 Pushing a `v*` tag runs `.github/workflows/release.yml`, which refuses to
 publish unless the tag matches `vcbot/__init__.py`, then attaches the built
@@ -228,6 +267,6 @@ Everything below lives in the `vcbot/` package.
   writes WAVs and transcripts using bounded Whisper concurrency. While
   recording, it keeps the voice UDP socket active through quiet periods.
 - `whisper_backend.py` connects WhisperStreaming processors to the shared
-  model pool and checks CUDA VRAM.
+  model pool and checks CUDA and ROCm VRAM.
 - `vendor/whisper_streaming/` contains the online WhisperStreaming module and license
   derived from [WhisperStreaming revision `6da90b4`](https://github.com/ufal/whisper_streaming/tree/6da90b44b7e50d79695e68166d2a2c7609c75abb).

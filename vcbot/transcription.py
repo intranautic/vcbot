@@ -23,9 +23,11 @@ from scipy.signal import resample_poly
 
 from . import config
 from .whisper_backend import (
+    ROCM_DEVICE,
     StreamingTranscriber,
+    WhisperBackendError,
     available_models,
-    cuda_memory_budget,
+    gpu_memory_budget,
     model_vram_bytes,
     whisper_load,
 )
@@ -48,8 +50,10 @@ MIN_AUDIBLE_FRAMES = 3
 MAX_HOLD_BYTES = 30 * PCM_BYTES_PER_SECOND
 
 
-def stream_limit(cuda):
-    return config.settings.whisper_streams or (4 if cuda else 2)
+def stream_limit(budget):
+    if budget and budget.device == ROCM_DEVICE:
+        return config.settings.whisper_streams or 1
+    return config.settings.whisper_streams or (4 if budget else 2)
 
 
 def _log_finalize_error(task):
@@ -70,8 +74,8 @@ def get_stream_pool():
     global _stream_pool
     with _resources_lock:
         if _stream_pool is None:
-            budget = cuda_memory_budget()
-            _stream_pool = StreamPool(stream_limit(budget is not None), budget)
+            budget = gpu_memory_budget()
+            _stream_pool = StreamPool(stream_limit(budget), budget)
         return _stream_pool
 
 
@@ -115,7 +119,7 @@ class StreamPool:
         self._cond = threading.Condition()
 
     def _acquire(self, name):
-        needed = model_vram_bytes(name) if self.budget else 0
+        needed = model_vram_bytes(name, self.device) if self.budget else 0
         with self._cond:
             while True:
                 matching = next((i for i, (key, _) in enumerate(self._available) if key == name), None)
@@ -133,7 +137,7 @@ class StreamPool:
                 evict = 1 if matching == 0 and len(self._available) > 1 else 0
                 if evict < len(self._available):
                     if self.budget:
-                        self._estimated_vram -= model_vram_bytes(self._available[evict][0])
+                        self._estimated_vram -= model_vram_bytes(self._available[evict][0], self.device)
                     del self._available[evict]
                     self._count -= 1
                     self._cond.notify_all()
@@ -170,11 +174,24 @@ class UnknownWhisperModel(ValueError):
     pass
 
 
+def recording_models():
+    try:
+        return available_models(get_stream_pool().device)
+    except WhisperBackendError:
+        # Model names remain useful even if the configured GPU is unavailable.
+        return available_models()
+
+
 def prepare_model(name):
     choices = available_models()
     if name not in choices:
         raise UnknownWhisperModel(f"Unknown Whisper model. Choose one of: {', '.join(choices)}.")
     pool = get_stream_pool()
+    choices = available_models(pool.device)
+    if name not in choices:
+        raise UnknownWhisperModel(
+            f"Whisper `{name}` is unavailable on `{pool.device}`. Choose one of: {', '.join(choices)}."
+        )
     return pool.run(name, lambda _: pool.device)
 
 

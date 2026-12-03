@@ -37,7 +37,7 @@ jobs:
         run: uv pip install "ruff>=0.6"
 
       - name: ruff check
-        run: .venv/bin/ruff check vcbot setup.py
+        run: .venv/bin/ruff check vcbot tests setup.py
 
   test:
     name: test ${{ matrix.python-version }}
@@ -68,7 +68,7 @@ jobs:
         run: uv pip install -e ".[dev]"
 
       - name: Unit tests
-        run: .venv/bin/python -m unittest -v vcbot.test_transcription
+        run: .venv/bin/python -m unittest discover -s tests -v
 
       - name: CLI entry point
         run: |
@@ -88,8 +88,8 @@ jobs:
           enable-cache: true
           python-version: "3.13"
 
-      - name: Build sdist and wheel
-        run: uv build
+      - name: Build sdist, wheel and ROCm bundle
+        run: make build-rocm
 
       - name: Install the wheel into a clean environment
         run: |
@@ -104,17 +104,20 @@ jobs:
           uv pip install --python .sdist-venv/bin/python --no-deps dist/*.tar.gz
           .sdist-venv/bin/vcbot --version
 
-      - name: Check wheel contents
+      - name: Check distribution contents
         run: |
           .sdist-venv/bin/python - <<'EOF'
-          import glob, sys, zipfile
+          import glob, sys, tarfile, zipfile
 
           wheel = glob.glob("dist/*.whl")[0]
           names = zipfile.ZipFile(wheel).namelist()
           problems = []
 
-          if any("test_transcription" in name for name in names):
-              problems.append("test module shipped in the wheel")
+          if any(name.startswith("tests/") or "/test_" in name for name in names):
+              problems.append("tests shipped in the wheel")
+          with tarfile.open(glob.glob("dist/*.tar.gz")[0]) as sdist:
+              if not any(name.endswith("/tests/test_transcription.py") for name in sdist.getnames()):
+                  problems.append("test suite missing from the source distribution")
           if not any(name.endswith("vendor/whisper_streaming/LICENSE") for name in names):
               problems.append("vendored LICENSE missing")
           entry_points = [name for name in names if name.endswith("entry_points.txt")]
@@ -139,6 +142,12 @@ jobs:
           echo "setup.py: $name $version (package reports $expected)"
           test "$name" = "vcbot"
           test "$version" = "$expected"
+
+      - name: Check the ROCm bundle
+        run: |
+          python3 -m zipfile -e dist/*-rocm-linux-x86_64.zip .rocm-bundle
+          sh -n .rocm-bundle/install-rocm.sh
+          cmp dist/*.whl .rocm-bundle/*.whl
 
       - uses: actions/upload-artifact@v4
         with:

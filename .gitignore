@@ -10,3 +10,5 @@ __pycache__/
 .build-venv/
 .ruff_cache/
 .venv/
+.venv-rocm/
+.venv-rocm-system/

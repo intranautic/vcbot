@@ -51,7 +51,7 @@ jobs:
           }
 
       - name: Build
-        run: uv build
+        run: make build-rocm
 
       - name: Smoke test the wheel
         run: |

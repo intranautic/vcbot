@@ -210,8 +210,8 @@ def _bounded_int(minimum, maximum):
 
 def _backend(value):
     value = value.strip().lower()
-    if value not in ("auto", "cpu", "cuda"):
-        raise argparse.ArgumentTypeError("must be auto, cpu, or cuda")
+    if value not in ("auto", "cpu", "cuda", "rocm"):
+        raise argparse.ArgumentTypeError("must be auto, cpu, cuda, or rocm")
     return value
 
 
@@ -280,13 +280,13 @@ def argument_parser():
         help="Run Silero VAD over each chunk to drop non-speech before transcription [WHISPER_VAD=1].",
     )
     add("--whisper-backend", "--whisper-device", env="WHISPER_BACKEND", dest="whisper_backend",
-        type=_backend, metavar="{auto,cpu,cuda}", help="Local faster-whisper device (default: auto).")
+        type=_backend, metavar="{auto,cpu,cuda,rocm}", help="Local Whisper backend (default: auto).")
     add("--whisper-streams", env="WHISPER_STREAMS", dest="whisper_streams", type=_positive_int,
-        metavar="COUNT", help="Maximum loaded or loading Whisper instances (default: 2 CPU / 4 CUDA).")
+        metavar="COUNT", help="Maximum loaded or loading Whisper instances (default: 2 CPU / 4 CUDA / 1 ROCm).")
     add("--whisper-workers", env="WHISPER_WORKERS", dest="whisper_workers", type=_positive_int,
         metavar="COUNT", help="Transcription worker threads (default: available logical CPUs, up to 32).")
     add("--whisper-vram-percent", env="WHISPER_VRAM_PERCENT", dest="whisper_vram_percent",
-        type=_bounded_int(1, 100), metavar="1-100", help="CUDA VRAM budget percentage (default: 75).")
+        type=_bounded_int(1, 100), metavar="1-100", help="GPU VRAM budget percentage (default: 75).")
     add("--whisper-chunk-seconds", env="WHISPER_CHUNK_SECONDS", dest="whisper_chunk_seconds",
         type=_bounded_int(1, 10), metavar="1-10", help="Seconds per streaming audio chunk (default: 2).")
     add("--whisper-pause-seconds", env="WHISPER_PAUSE_SECONDS", dest="whisper_pause_seconds",
