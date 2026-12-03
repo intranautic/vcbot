@@ -166,8 +166,12 @@ class Settings:
     whisper_streams: int | None = None
     whisper_workers: int | None = None
     whisper_vram_percent: int = 75
-    whisper_chunk_seconds: int = 5
+    whisper_buffer_seconds: float | None = None
+    whisper_push_ratio: float = 2
+    whisper_chunk_seconds: int = 2
     whisper_pause_seconds: float = 1
+    preload_model: bool = False
+    whisper_idle_seconds: float | None = None
     debug: bool = False
 
 
@@ -199,6 +203,13 @@ def _positive_seconds(value):
     if not math.isfinite(seconds) or seconds <= 0:
         raise argparse.ArgumentTypeError("must be a finite number greater than zero")
     return seconds
+
+
+def _push_ratio(value):
+    ratio = float(value)
+    if not math.isfinite(ratio) or ratio < 1:
+        raise argparse.ArgumentTypeError("must be a finite number greater than or equal to 1")
+    return ratio
 
 
 def _bounded_int(minimum, maximum):
@@ -292,10 +303,26 @@ def argument_parser():
         metavar="COUNT", help="Transcription worker threads (default: available logical CPUs, up to 32).")
     add("--whisper-vram-percent", env="WHISPER_VRAM_PERCENT", dest="whisper_vram_percent",
         type=_bounded_int(1, 100), metavar="1-100", help="GPU VRAM budget percentage (default: 75).")
+    add("--whisper-buffer-seconds", env="WHISPER_BUFFER_SECONDS", dest="whisper_buffer_seconds",
+        type=_positive_seconds, metavar="SECONDS",
+        help="Initial seconds of audio per push; grows while the previous push is still busy (default: 2).")
+    add("--whisper-push-ratio", env="WHISPER_PUSH_RATIO", dest="whisper_push_ratio",
+        type=_push_ratio, metavar="RATIO",
+        help="Multiplier for the next push target while a speaker is backlogged (default: 2).")
     add("--whisper-chunk-seconds", env="WHISPER_CHUNK_SECONDS", dest="whisper_chunk_seconds",
-        type=_bounded_int(1, 10), metavar="1-10", help="Seconds per streaming audio chunk (default: 2).")
+        type=_bounded_int(1, 10), metavar="1-10",
+        help="Legacy fixed base buffer; --whisper-buffer-seconds takes precedence (default: 2).")
     add("--whisper-pause-seconds", env="WHISPER_PAUSE_SECONDS", dest="whisper_pause_seconds",
         type=_positive_seconds, metavar="SECONDS", help="Silence before flushing a speaker (default: 1).")
+    preload_env = os.getenv("WHISPER_PRELOAD_MODEL")
+    parser.add_argument(
+        "--preload-model", action=argparse.BooleanOptionalAction,
+        default=defaults.preload_model if not preload_env else preload_env == "1",
+        help="Load the configured Whisper model when the gateway becomes ready [WHISPER_PRELOAD_MODEL=1].",
+    )
+    add("--whisper-idle-seconds", env="WHISPER_IDLE_SECONDS", dest="whisper_idle_seconds",
+        type=_positive_seconds, metavar="SECONDS",
+        help="Evict pooled Whisper models after this much idle time (default: never).")
     parser.add_argument(
         "--debug", action=argparse.BooleanOptionalAction, default=os.getenv("SELFBOT_DEBUG") == "1",
         help="Enable local command and voice debug logging [SELFBOT_DEBUG=1].",
@@ -321,4 +348,9 @@ def parse_startup(parser, argv=None):
         values["whisper_language"] = normalize_whisper_language(values["whisper_language"])
     except ValueError as error:
         parser.error(f"--whisper-language: {error}")
+    if values["whisper_idle_seconds"] is not None:
+        try:
+            values["whisper_idle_seconds"] = _positive_seconds(values["whisper_idle_seconds"])
+        except (ValueError, argparse.ArgumentTypeError) as error:
+            parser.error(f"--whisper-idle-seconds: {error}")
     return token, Settings(**values)

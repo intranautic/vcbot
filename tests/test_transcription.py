@@ -80,6 +80,15 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(session.status, "complete")
         self.assertIsNone(session.transcript)
 
+    async def test_archive_reuses_pcm_ownership_when_transcription_does_not_queue_it(self):
+        recording = t.Recording(self.channel, None)
+        pcm = bytearray(3840)
+        with patch.object(recording.io, "submit") as submit:
+            recording.save_chunk(1, pcm, endpoint=False)
+        self.assertIs(submit.call_args.args[2], pcm)
+        recording._release_wav_backlog(len(pcm))
+        await recording.finish()
+
     async def test_timeline_records_capture_offsets_for_archived_audio(self):
         recording = t.Recording(self.channel, None)
         recording.save_chunk(1, bytes(3840), captured_at=recording.started_at + 5)
@@ -745,6 +754,71 @@ class BackpressureTests(unittest.IsolatedAsyncioTestCase):
         self.pool = Mock(max_streams=2, device="cpu")
         self.enterContext(patch.object(t, "get_stream_pool", return_value=self.pool))
         self.channel = SimpleNamespace(id=17, guild=SimpleNamespace(get_member=lambda _: None))
+
+    async def test_buffer_grows_while_a_stream_is_busy_and_resets_after_push(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        speaker = t.Speaker(1)
+        recording.inflight[1] = Mock()
+        try:
+            for factor, expected in zip((1, 2, 4, 8), (2, 4, 4, 4), strict=True):
+                speaker.pcm = bytearray(factor * recording.chunk_bytes)
+                self.assertFalse(recording.ready_to_push(speaker))
+                self.assertEqual(speaker.push_bytes, expected * recording.chunk_bytes)
+            self.assertTrue(speaker.streaming)
+
+            del recording.inflight[1]
+            speaker.pcm = bytearray(6 * recording.chunk_bytes)
+            self.assertTrue(recording.ready_to_push(speaker))
+            t.TranscribingVoiceClient._flush(client, speaker, endpoint=False)
+            self.assertEqual(recording.queued_bytes, 6 * recording.chunk_bytes)
+            self.assertEqual(speaker.push_bytes, 0)
+            self.assertEqual(speaker.pcm, bytearray())
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_free_stream_pushes_at_the_base_buffer(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        speaker = t.Speaker(1)
+        speaker.pcm = bytearray(recording.chunk_bytes - 1)
+        self.assertFalse(recording.ready_to_push(speaker))
+        speaker.pcm.append(0)
+        self.assertTrue(recording.ready_to_push(speaker))
+        try:
+            t.TranscribingVoiceClient._flush(client, speaker, endpoint=False)
+            self.assertEqual(recording.queued_bytes, recording.chunk_bytes)
+            self.assertEqual(speaker.push_bytes, 0)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_forced_pause_flush_resets_the_grown_target(self):
+        recording = t.Recording(self.channel, "base")
+        client = SimpleNamespace(recording=recording)
+        speaker = t.Speaker(1)
+        speaker.pcm = bytearray(2 * recording.chunk_bytes)
+        speaker.push_bytes = 4 * recording.chunk_bytes
+        try:
+            t.TranscribingVoiceClient._flush(client, speaker, force=True)
+            self.assertEqual(recording.queued_bytes, 2 * recording.chunk_bytes)
+            self.assertEqual(speaker.push_bytes, 0)
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
+
+    async def test_buffer_seconds_override_the_legacy_chunk_setting(self):
+        settings = replace(
+            config.Settings(),
+            recordings_dir=Path(self.enterContext(TemporaryDirectory())),
+            whisper_workers=2,
+            whisper_buffer_seconds=1.5,
+            whisper_chunk_seconds=9,
+        )
+        self.enterContext(patch.object(config, "settings", settings))
+        recording = t.Recording(self.channel, "base")
+        try:
+            self.assertEqual(recording.chunk_bytes, round(1.5 * t.PCM_BYTES_PER_SECOND))
+        finally:
+            await asyncio.wait_for(recording.finish(), 10)
 
     async def test_flush_holds_audio_while_the_speaker_stream_is_busy(self):
         recording = t.Recording(self.channel, "base")

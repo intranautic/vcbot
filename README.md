@@ -111,8 +111,12 @@ vcbot --prefix '!' --reply-delete-after 30 --recordings-dir ./voice-logs --debug
 | `--whisper-streams` | `WHISPER_STREAMS` | 2 on CPU, 4 on CUDA, or 1 on ROCm |
 | `--whisper-workers` | `WHISPER_WORKERS` | Available logical CPUs, capped at 32 by default |
 | `--whisper-vram-percent` | `WHISPER_VRAM_PERCENT` | 75% on CUDA and ROCm |
-| `--whisper-chunk-seconds` | `WHISPER_CHUNK_SECONDS` | 2 seconds (1–10) |
+| `--whisper-buffer-seconds` | `WHISPER_BUFFER_SECONDS` | 2 seconds; initial audio retained before a push |
+| `--whisper-push-ratio` | `WHISPER_PUSH_RATIO` | 2; multiplies the next target while the previous push is still busy |
+| `--whisper-chunk-seconds` | `WHISPER_CHUNK_SECONDS` | Legacy base buffer (1–10); `--whisper-buffer-seconds` takes precedence |
 | `--whisper-pause-seconds` | `WHISPER_PAUSE_SECONDS` | 1 second |
+| `--preload-model` / `--no-preload-model` | `WHISPER_PRELOAD_MODEL=1` | Off; load the configured model when the gateway becomes ready |
+| `--whisper-idle-seconds` | `WHISPER_IDLE_SECONDS` | Never; evict pooled models after this much idle time |
 | `--debug` / `--no-debug` | `SELFBOT_DEBUG=1` | Off |
 
 ## Commands
@@ -283,11 +287,15 @@ Recording also leaves 6 dB of headroom inside the Opus decoder before saving
 ## Recording
 
 WhisperStreaming runs a separate online processor for each speaker. During
-continuous speech it receives audio about every two seconds by default, confirms words
-that agree across successive passes, and trims completed segments to keep the
-working audio window short. A pause, speaker disconnect, or recording stop
-flushes any remaining words. WhisperStreaming uses faster-whisper with
-CTranslate2 on CPU and NVIDIA CUDA, and Transformers with PyTorch on AMD ROCm.
+continuous speech it receives the retained audio after about two seconds by
+default, confirms words that agree across successive passes, and trims
+completed segments to keep the working audio window short. If a speaker's
+previous push is still queued or transcribing, the next target grows by
+`--whisper-push-ratio` (2, 4, then 8 seconds by default) instead of adding more
+small chunks. Once that target is reached and the stream is free, all retained
+audio is pushed. A pause, speaker disconnect, or recording stop flushes any
+remaining words. WhisperStreaming uses faster-whisper with CTranslate2 on CPU
+and NVIDIA CUDA, and Transformers with PyTorch on AMD ROCm.
 On ROCm, one model can batch up to four ready speakers from the same call
 when their language and decoder prompt match. Each speaker's audio still runs
 in order; lone speakers are processed as soon as their audio is ready. If a
@@ -314,6 +322,9 @@ Distil-Whisper checkpoints are trained for English speech.
 Whisper instances across all calls and model names in the process. The default
 is 2 on CPU, 4 on CUDA, or 1 on ROCm. Set the limit to 1 if RAM or VRAM is
 limited. Idle instances are reused or evicted if another model needs their slot.
+Set `--preload-model` to load the configured model as soon as the gateway is
+ready, and `--whisper-idle-seconds` to release pooled models that have been
+unused for that long. Idle eviction never interrupts a checked-out model.
 
 Whisper detects the spoken language separately on every chunk unless one is
 given. Set `--whisper-language es` (or `WHISPER_LANGUAGE`) to make that the

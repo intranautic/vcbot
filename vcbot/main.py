@@ -49,6 +49,7 @@ from .transcription import (
     PCM_BYTES_PER_SECOND,
     RecordingUnavailable,
     TranscribingVoiceClient,
+    get_stream_pool,
     input_level,
     prepare_model,
     recording_models,
@@ -91,14 +92,61 @@ class EphemeralHelpCommand(commands.DefaultHelpCommand):
 
 
 class SelfBot(commands.Bot):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.model_tasks = set()
+        self.model_lifecycle_started = False
+
     async def get_context(self, message, /, *, cls=EphemeralContext):
         return await super().get_context(message, cls=cls)
 
+    def start_model_lifecycle(self):
+        """Start optional model preload and idle eviction exactly once."""
+        if self.model_lifecycle_started:
+            return
+        self.model_lifecycle_started = True
+        if config.settings.preload_model:
+            self._spawn_model_task(_preload_configured_model())
+        if config.settings.whisper_idle_seconds is not None:
+            self._spawn_model_task(_evict_idle_models())
+
+    def _spawn_model_task(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.model_tasks.add(task)
+        task.add_done_callback(self.model_tasks.discard)
+
     async def close(self):
         try:
+            for task in tuple(self.model_tasks):
+                task.cancel()
+            if self.model_tasks:
+                await asyncio.gather(*self.model_tasks, return_exceptions=True)
             await super().close()
         finally:
             await wait_for_recordings()
+
+
+async def _preload_configured_model():
+    name = config.settings.whisper_model
+    try:
+        device = await asyncio.to_thread(prepare_model, name)
+    except Exception:
+        logger.exception("Could not preload Whisper model %s", name)
+        return
+    logger.info("Preloaded Whisper model %s on %s", name, device)
+
+
+async def _evict_idle_models():
+    idle = config.settings.whisper_idle_seconds
+    if idle is None:
+        return
+    pool = get_stream_pool()
+    interval = min(30.0, max(1.0, idle / 2))
+    while True:
+        await asyncio.sleep(interval)
+        dropped = await asyncio.to_thread(pool.evict_idle, idle)
+        if dropped:
+            logger.info("Evicted %d idle Whisper model(s)", dropped)
 
 
 bot = SelfBot(
@@ -389,6 +437,7 @@ async def _play_next(ctx, voice, queue):
 @bot.event
 async def on_ready():
     logger.info("Discord gateway ready")
+    bot.start_model_lifecycle()
 
 
 @bot.event

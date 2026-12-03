@@ -33,6 +33,29 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
                     message = SimpleNamespace(author=SimpleNamespace(id=author), content=text)
                     self.assertEqual(app.command_prefix(client, message), expected)
 
+    async def test_model_lifecycle_starts_preload_and_idle_eviction_once(self):
+        bot = app.SelfBot(command_prefix=">", user_bot=True)
+        settings = config.Settings(preload_model=True, whisper_idle_seconds=60)
+        with patch.object(config, "settings", settings), \
+             patch.object(app, "_preload_configured_model", new=AsyncMock()), \
+             patch.object(app, "_evict_idle_models", new=AsyncMock()), \
+             patch.object(bot, "_spawn_model_task", wraps=bot._spawn_model_task) as spawn:
+            bot.start_model_lifecycle()
+            bot.start_model_lifecycle()
+            await asyncio.gather(*bot.model_tasks)
+            await asyncio.sleep(0)
+        self.assertEqual(spawn.call_count, 2)
+        self.assertFalse(bot.model_tasks)
+
+    async def test_configured_model_preloads_and_logs_the_device(self):
+        settings = config.Settings(whisper_model="tiny")
+        with patch.object(config, "settings", settings), \
+             patch.object(app, "prepare_model", return_value="cpu") as prepare, \
+             patch.object(app.logger, "info") as info:
+            await app._preload_configured_model()
+        prepare.assert_called_once_with("tiny")
+        self.assertEqual(info.call_args.args[1:], ("tiny", "cpu"))
+
     async def test_ephemeral_context_supplies_default_but_respects_override(self):
         with patch.object(config, "settings", config.Settings(reply_delete_after=9)), \
              patch.object(commands.Context, "send", new_callable=AsyncMock) as send:

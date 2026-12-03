@@ -15,7 +15,7 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.recording = SimpleNamespace(
             rtp_received=0, rtp_decoded=0, rtp_errors=0, rtp_lost=0, rtp_late=0,
             rtp_reordered=0, rtp_duplicates=0, pause_seconds=1, chunk_bytes=100,
-            excluded=set(), resumed_at={}, save_chunk=Mock(),
+            excluded=set(), resumed_at={}, save_chunk=Mock(), ready_to_push=Mock(return_value=False),
             add_marker=Mock(), channel_id=17, started_at=9,
         )
         self.speaker = transcription.Speaker(user_id=42, decoder=Mock())

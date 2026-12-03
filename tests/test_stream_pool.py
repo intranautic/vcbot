@@ -56,3 +56,16 @@ class StreamPoolTests(unittest.TestCase):
         self.assertEqual([call.args for call in load.call_args_list], [
             ("tiny", "cpu"), ("base", "cpu"), ("tiny", "cpu"),
         ])
+
+    def test_evicts_only_models_idle_for_the_configured_time(self):
+        pool = transcription.StreamPool(2)
+        tiny, base, replacement = object(), object(), object()
+        with patch.object(transcription, "whisper_load", side_effect=[tiny, base, replacement]), \
+             patch.object(transcription, "perf_counter", side_effect=[0, 10, 16, 20]):
+            self.assertEqual(pool.run("tiny", id), id(tiny))
+            self.assertEqual(pool.run("base", id), id(base))
+            self.assertEqual(pool.evict_idle(5, now=12), 1)
+            self.assertEqual(pool.evict_idle(5, now=12), 0)
+            self.assertEqual(pool.run("base", id), id(base))
+            self.assertEqual(pool.run("tiny", id), id(replacement))
+        self.assertEqual(pool.evict_idle(5, now=20.1), 0)

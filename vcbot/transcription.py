@@ -69,6 +69,7 @@ MIN_AUDIBLE_FRAMES = 3
 # Hold at most this much audio per speaker while its previous chunk is still
 # queued or being transcribed, so backpressure cannot grow without bound.
 MAX_HOLD_BYTES = 30 * PCM_BYTES_PER_SECOND
+MAX_PUSH_BYTES = 8 * PCM_BYTES_PER_SECOND
 MAX_WAV_BACKLOG_BYTES = 32 * 1024 * 1024
 MAX_WAV_PART_BYTES = (1 << 32) - 64  # Leave room for RIFF headers; align to a stereo frame.
 # Batch archive writes through a buffered file so voice capture does not pay for
@@ -195,6 +196,13 @@ class WavTrack:
     failed: bool = False
 
 
+@dataclass(slots=True)
+class _PooledModel:
+    name: str
+    model: object
+    idle_since: float
+
+
 class StreamPool:
     """Cap Whisper instances across all models and recordings in this process."""
 
@@ -212,12 +220,12 @@ class StreamPool:
         needed = model_vram_bytes(name, self.device) if self.budget else 0
         with self._cond:
             while True:
-                matching = next((i for i, (key, _) in enumerate(self._available) if key == name), None)
+                matching = next((i for i, entry in enumerate(self._available) if entry.name == name), None)
                 estimated = self._estimated_vram + (needed if matching is None else 0)
                 has_slot = matching is not None or self._count < self.max_streams
                 if has_slot and (self.budget is None or self.budget.allows(estimated)):
                     if matching is not None:
-                        return self._available.pop(matching)[1]
+                        return self._available.pop(matching).model
                     self._count += 1
                     self._estimated_vram = estimated
                     break
@@ -227,7 +235,7 @@ class StreamPool:
                 evict = 1 if matching == 0 and len(self._available) > 1 else 0
                 if evict < len(self._available):
                     if self.budget:
-                        self._estimated_vram -= model_vram_bytes(self._available[evict][0], self.device)
+                        self._estimated_vram -= model_vram_bytes(self._available[evict].name, self.device)
                     del self._available[evict]
                     self._count -= 1
                     self._cond.notify_all()
@@ -255,7 +263,7 @@ class StreamPool:
             return operation(model, *args)
         finally:
             with self._cond:
-                self._available.append((name, model))
+                self._available.append(_PooledModel(name, model, perf_counter()))
                 del model
                 self._cond.notify_all()
 
@@ -264,15 +272,35 @@ class StreamPool:
         dropped = 0
         with self._cond:
             kept = []
-            for key, model in self._available:
-                if name is not None and key != name:
-                    kept.append((key, model))
+            for entry in self._available:
+                if name is not None and entry.name != name:
+                    kept.append(entry)
                     continue
                 if self.budget:
-                    self._estimated_vram -= model_vram_bytes(key, self.device)
+                    self._estimated_vram -= model_vram_bytes(entry.name, self.device)
                 self._count -= 1
                 dropped += 1
-                del model
+            self._available = kept
+            if dropped:
+                self._cond.notify_all()
+        return dropped
+
+    def evict_idle(self, seconds, now=None):
+        """Drop models unused for at least `seconds`, preserving active ones."""
+        if seconds is None or seconds <= 0:
+            return 0
+        now = perf_counter() if now is None else now
+        dropped = 0
+        with self._cond:
+            kept = []
+            for entry in self._available:
+                if now - entry.idle_since < seconds:
+                    kept.append(entry)
+                    continue
+                if self.budget:
+                    self._estimated_vram -= model_vram_bytes(entry.name, self.device)
+                self._count -= 1
+                dropped += 1
             self._available = kept
             if dropped:
                 self._cond.notify_all()
@@ -372,6 +400,7 @@ class Speaker:
     jitter_timer: asyncio.TimerHandle | None = None
     streaming: bool = False
     buffer_started: float | None = None
+    push_bytes: int = 0
     recent_audio: deque = field(default_factory=lambda: deque(maxlen=LEVEL_RING_PACKETS))
     level_buckets: deque = field(default_factory=lambda: deque(maxlen=LEVEL_BUCKET_COUNT))
     level_at: float | None = None
@@ -439,7 +468,14 @@ class Recording:
         self.parallelism = min(self.streams.max_streams, config.worker_count()) if self.streams else 0
         self.channel_id = channel.id
         recordings_dir = config.settings.recordings_dir
-        self.chunk_bytes = config.settings.whisper_chunk_seconds * PCM_BYTES_PER_SECOND
+        buffer_seconds = config.settings.whisper_buffer_seconds
+        if buffer_seconds is None:
+            buffer_seconds = config.settings.whisper_chunk_seconds
+        self.chunk_bytes = max(
+            1, min(self.MAX_CHUNK_BYTES, round(buffer_seconds * PCM_BYTES_PER_SECOND))
+        )
+        self.push_ratio = max(1.0, config.settings.whisper_push_ratio)
+        self.max_push_bytes = max(self.chunk_bytes, MAX_PUSH_BYTES)
         self.pause_seconds = config.settings.whisper_pause_seconds
         recordings_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -694,10 +730,12 @@ class Recording:
             else:
                 self.wav_dropped_bytes += size
         try:
-            snapshot = bytes(pcm) if archive else None
             queued = not self.audio_only and self._enqueue_audio(user_id, pcm, endpoint, captured_at)
-            if snapshot is not None:
-                self.io.submit(self._archive_audio, user_id, snapshot, not queued, captured_at)
+            if archive:
+                # When inference also owns the buffer, snapshot it for the
+                # archive. Otherwise transfer the buffer without copying.
+                buffered = bytes(pcm) if queued else pcm
+                self.io.submit(self._archive_audio, user_id, buffered, not queued, captured_at)
         except BaseException:
             if archive:
                 self._release_wav_backlog(size)
@@ -769,6 +807,28 @@ class Recording:
         return user_id in self.inflight or any(
             entry.user_id == user_id for entry in self.pending
         )
+
+    def ready_to_push(self, speaker):
+        """Whether the speaker has enough retained audio for a non-final push.
+
+        While the previous push is still queued or transcribing, grow the next
+        target by ``push_ratio`` instead of adding another small chunk. Once the
+        stream is free and the target is reached, flush all retained audio. The
+        target resets after every push and at pause/endpoint flushes.
+        """
+        target = speaker.push_bytes or self.chunk_bytes
+        if len(speaker.pcm) < target:
+            return False
+        if not self.stream_busy(speaker.user_id):
+            return True
+        if len(speaker.pcm) >= MAX_HOLD_BYTES:
+            return True
+        if self.push_ratio > 1 and speaker.push_bytes < self.max_push_bytes:
+            speaker.push_bytes = min(
+                self.max_push_bytes, max(target + 1, round(target * self.push_ratio))
+            )
+        speaker.streaming = True
+        return False
 
     def _write_audio(self, user_id, pcm, wav_only):
         track = self.tracks.setdefault(user_id, WavTrack())
@@ -1455,7 +1515,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
         if not speaker.pcm:
             speaker.buffer_started = now
         speaker.pcm.extend(pcm)
-        if len(speaker.pcm) >= recording.chunk_bytes:
+        if recording.ready_to_push(speaker):
             self._flush(speaker, endpoint=False)
 
     def _recording_tick(self):
@@ -1481,7 +1541,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 idle = now - speaker.last_audio
                 if idle >= recording.pause_seconds:
                     self._flush(speaker, force=True)
-                elif len(speaker.pcm) >= recording.chunk_bytes:
+                elif recording.ready_to_push(speaker):
                     # Retry a chunk that backpressure held back once the
                     # speaker's previous chunk has been transcribed.
                     self._flush(speaker, endpoint=False)
@@ -1502,6 +1562,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 return
         pcm = speaker.pcm
         speaker.pcm = bytearray()
+        speaker.push_bytes = 0
         captured_at, speaker.buffer_started = speaker.buffer_started, None
         speaker.streaming = not endpoint
         recording.save_chunk(speaker.user_id, pcm, endpoint=endpoint, captured_at=captured_at)
