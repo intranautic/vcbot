@@ -212,9 +212,13 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
         # raises io.UnsupportedOperation instead.
         capture = Mock(fileno=Mock(return_value=-1))
         widget = OutputLog()
-        widget.app = Mock()
-        with patch("sys.stdout", capture), patch("sys.stderr", capture):
+        with (
+            patch.object(widget, "begin_capture_print") as begin_capture,
+            patch("sys.stdout", capture),
+            patch("sys.stderr", capture),
+        ):
             widget.on_mount()
+            begin_capture.assert_called_once_with()
             with self.assertRaises(io.UnsupportedOperation):
                 sys.stdout.fileno()
             with self.assertRaises(io.UnsupportedOperation):

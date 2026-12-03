@@ -1358,16 +1358,37 @@ async def sessions(ctx: commands.Context, *, args: str = ""):
                     else await asyncio.to_thread(transcript_tail, session.channel_id, count, session.transcript))
             markers = await asyncio.to_thread(read_markers, session.directory)
             marker_lines = []
-            for marker in markers[-50:]:
+            gap_lines = []
+            gap_total = 0
+            for marker in markers:
+                kind = str(marker.get("kind") or "marker")
                 try:
                     when = format_timestamp(marker["time"])
                 except (KeyError, TypeError, ValueError):
                     continue
+                if kind == "gap":
+                    packets = marker.get("packets")
+                    if not isinstance(packets, int):
+                        match = re.search(r"[0-9]+", str(marker.get("label") or ""))
+                        packets = int(match.group()) if match else 0
+                    if packets:
+                        gap_total += packets
+                        speaker = marker.get("speaker")
+                        gap_lines.append(
+                            f"[{when}] user {speaker} · {packets} packet(s) missing"
+                            if speaker is not None else f"[{when}] {packets} packet(s) missing"
+                        )
+                    continue
                 label = f": {marker['label']}" if marker.get("label") else ""
-                marker_lines.append(f"[{when}] {marker.get('kind', 'marker')}{label}")
+                marker_lines.append(f"[{when}] {kind}{label}")
             detail = text or "No transcription lines yet."
+            if gap_lines:
+                detail += (
+                    f"\n\n**Gap timeline:** {len(gap_lines)} event(s) · "
+                    f"{gap_total} packet(s) missing\n" + "\n".join(gap_lines[-50:])
+                )
             if marker_lines:
-                detail += "\n\n**Timeline**\n" + "\n".join(marker_lines)
+                detail += "\n\n**Timeline**\n" + "\n".join(marker_lines[-50:])
             await ctx.send(f"{session.directory.name} · {await session_status(session)}\n{detail}")
             return
 
