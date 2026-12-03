@@ -27,6 +27,7 @@ from scipy.signal import resample_poly
 
 from . import config
 from .archive import AUDIO_ONLY_MARKER, find_session, write_status
+from .exports import MARKERS_FILE, SEGMENTS_FILE, append_jsonl, write_speakers
 from .whisper_backend import (
     ROCM_BATCH_SIZE,
     ROCM_DEVICE,
@@ -41,6 +42,10 @@ from .whisper_backend import (
 log = logging.getLogger(__name__)
 PCM_BYTES_PER_SECOND = 48000 * 2 * 2  # 48 kHz, stereo, signed 16-bit
 RTP_RESYNC_SECONDS = 5.0
+# Discord sends 20 ms Opus frames. Hold a few packets briefly so ordinary
+# network reordering is decoded in sequence without adding audible latency.
+RTP_JITTER_FRAMES = 4
+RTP_JITTER_SECONDS = 0.08
 UDP_KEEPALIVE_SECONDS = 5.0
 PAUSE_CHECK_SECONDS = 0.25
 RTP_NONCE_SUFFIX = bytes(20)
@@ -319,9 +324,16 @@ class Speaker:
     pcm: bytearray = field(default_factory=bytearray)
     last_audio: float = 0
     sequence: int | None = None
+    highest_sequence: int | None = None
+    jitter: dict[int, tuple[int, bytes, float]] = field(default_factory=dict)
+    jitter_timer: asyncio.TimerHandle | None = None
     streaming: bool = False
     buffer_started: float | None = None
     recent_audio: deque = field(default_factory=lambda: deque(maxlen=512))
+
+
+class RecordingUnavailable(RuntimeError):
+    """The local system cannot decode Discord voice at all."""
 
 
 @dataclass(slots=True)
@@ -381,6 +393,9 @@ class Recording:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         self.directory = Path(tempfile.mkdtemp(dir=recordings_dir, prefix=f"{stamp}-{channel.id}-"))
         self.transcript_path = None if self.audio_only else self.directory / "transcript.txt"
+        self.segments_path = None if self.audio_only else self.directory / SEGMENTS_FILE
+        self.markers_path = self.directory / MARKERS_FILE
+        self.speaker_names = {}
         write_status(self.directory, "active")
         if self.audio_only:
             (self.directory / AUDIO_ONLY_MARKER).touch(exist_ok=False)
@@ -397,10 +412,14 @@ class Recording:
         self.speaker_streams = {}
         self.audio_error = None
         self.transcript_error = None
+        self.marker_error = None
         self.echo_transcript = True
         self.rtp_received = 0
         self.rtp_decoded = 0
         self.rtp_errors = 0
+        self.rtp_lost = 0
+        self.rtp_reordered = 0
+        self.rtp_duplicates = 0
         self.last_decoded_at = None
         self.transcript_lines = 0
         self.transcription_errors = 0
@@ -417,6 +436,7 @@ class Recording:
         self.resumed_at = {}
         self.worker = None if self.audio_only else asyncio.create_task(self._write_transcripts(channel))
         _open_recordings[self.directory] = self
+        self.add_marker("recording-start")
 
     def diagnostics(self):
         last = "none yet"
@@ -425,7 +445,8 @@ class Recording:
             last = f"{age:.1f}s ago"
         packets = (
             f"**Voice packets:** {self.rtp_received} received · {self.rtp_decoded} decoded · "
-            f"{self.rtp_errors} decode errors · last decoded {last}"
+            f"{self.rtp_errors} decode errors · {self.rtp_reordered} reordered · "
+            f"{self.rtp_lost} lost · {self.rtp_duplicates} duplicates · last decoded {last}"
         )
         if self.audio_only:
             return [
@@ -451,6 +472,35 @@ class Recording:
         for stream in self.speaker_streams.values():
             stream.vad = self.vad
         return self.vad
+
+    def elapsed(self, now=None):
+        if now is None:
+            now = asyncio.get_running_loop().time()
+        return max(0.0, now - self.started_at)
+
+    def add_marker(self, kind, label=None, *, at=None, user_id=None):
+        """Append a capture-relative timeline marker without blocking capture."""
+        record = {"time": self.elapsed(at), "kind": str(kind)}
+        if label:
+            record["label"] = str(label)
+        if user_id is not None:
+            record["speaker"] = int(user_id)
+        self.io.submit(self._append_marker, record)
+        return record
+
+    def _append_marker(self, record):
+        try:
+            append_jsonl(self.markers_path, record)
+        except OSError as error:
+            if self.marker_error is None:
+                self.marker_error = error
+            log.warning("Could not save recording marker", exc_info=error)
+
+    def mark(self, label):
+        label = " ".join(str(label).split())[:200]
+        if not label:
+            raise ValueError("Add a label after the command, for example `mark intro`.")
+        return self.add_marker("mark", label)
 
     def health(self, speakers, now):
         summary = f"**Recording:** `{self.directory.name}` · {now - self.started_at:.1f}s elapsed"
@@ -623,6 +673,25 @@ class Recording:
         if self.echo_transcript:
             _queue_transcript_echo(line)
 
+    def _write_transcript(self, user_id, name, text, start, end):
+        self._write_line(f"{name} ({user_id}): {text}")
+        if self.segments_path is not None:
+            try:
+                append_jsonl(self.segments_path, {
+                    "start": start, "end": end, "speaker": user_id, "name": name,
+                    "text": text, "source": "live",
+                })
+            except OSError as error:
+                if self.transcript_error is None:
+                    self.transcript_error = error
+                log.warning("Could not save timestamped transcript segment", exc_info=error)
+        if name and self.speaker_names.get(user_id) != name:
+            self.speaker_names[user_id] = name
+            try:
+                write_speakers(self.directory, self.speaker_names)
+            except OSError as error:
+                log.warning("Could not save speaker names", exc_info=error)
+
     def _close_files(self):
         for track in self.tracks.values():
             if track.writer is None:
@@ -669,11 +738,17 @@ class Recording:
                         self.first_text_latency = now - self.first_audio_at
                     if chunk is not None and chunk.captured_at is not None:
                         chunk.timings["text_ready"] = now - chunk.captured_at
-                    await loop.run_in_executor(
-                        self.io,
-                        self._write_line,
-                        f"{self._speaker_name(channel, user_id)} ({user_id}): {text}",
-                    )
+                    name = self._speaker_name(channel, user_id)
+                    if chunk is not None:
+                        start = max(0.0, chunk.captured_at - self.started_at)
+                        finish = start + len(chunk.pcm) / PCM_BYTES_PER_SECOND
+                        await loop.run_in_executor(
+                            self.io, self._write_transcript, user_id, name, text, start, finish,
+                        )
+                    else:
+                        await loop.run_in_executor(
+                            self.io, self._write_line, f"{name} ({user_id}): {text}",
+                        )
                 if chunk is not None:
                     self.vad_skipped_chunks += "vad" in chunk.timings and "model_wait" not in chunk.timings
                     for stage, duration in chunk.timings.items():
@@ -833,6 +908,7 @@ class Recording:
 
     async def _finish(self):
         status = "failed"
+        self.add_marker("recording-end")
         try:
             try:
                 if self.worker is not None:
@@ -873,12 +949,15 @@ class TranscribingVoiceClient(discord.VoiceClient):
         channel_id = data["channel_id"]
         if (self.recording is not None and channel_id is not None
                 and int(channel_id) != self.recording.channel_id):
+            self.recording.add_marker("channel-change", f"moved to channel {channel_id}")
             self.stop_recording()
         await super().on_voice_state_update(data)
 
     async def _voice_event(self, ws, message):
         op, data = message["op"], message["d"]
         if op == ws.READY:
+            if self.recording is not None:
+                self.recording.add_marker("reconnect", "voice gateway reconnected")
             self._clear_speakers()
             if not self._receiving:
                 # Keep draining UDP between recordings so the next session
@@ -890,17 +969,29 @@ class TranscribingVoiceClient(discord.VoiceClient):
             previous = self.speakers.get(ssrc)
             if previous is None or previous.user_id != user_id:
                 if previous:
+                    self._drain_jitter(previous)
                     self._flush(previous, force=True)
                 self.speakers[ssrc] = Speaker(user_id)
         elif op == ws.CLIENT_DISCONNECT:
             user_id = int(data["user_id"])
             for ssrc, speaker in list(self.speakers.items()):
                 if speaker.user_id == user_id:
+                    self._drain_jitter(speaker)
                     self._flush(self.speakers.pop(ssrc), force=True)
 
     def start_recording(self, model_name, language=None, vad=None):
         if self.recording:
             return self.recording
+        try:
+            # Decoder construction loads libopus if it is available. Do this
+            # before creating files or loading Whisper so a missing system
+            # library is reported immediately instead of as silent decode errors.
+            discord.opus.Decoder()
+        except (discord.opus.OpusNotLoaded, OSError, RuntimeError) as error:
+            raise RecordingUnavailable(
+                "Opus decoding is unavailable. Install libopus (for example, "
+                "`pacman -S opus`, `apt install libopus0`, or `brew install opus`) and restart the bot."
+            ) from error
         self.recording = Recording(self.channel, model_name, language=language, vad=vad)
         self._next_keepalive = 0.0
         self._keepalive_counter = 0
@@ -914,15 +1005,18 @@ class TranscribingVoiceClient(discord.VoiceClient):
         if not excluded:
             recording.resumed_at[user_id] = self.loop.time()
             recording.excluded.discard(user_id)
+            recording.add_marker("include", user_id=user_id)
             return
         for speaker in self.speakers.values():
             if speaker.user_id == user_id:
                 # Persist audio already captured and end its streaming hypothesis.
+                self._drain_jitter(speaker)
                 self._flush(speaker, force=True)
                 speaker.recent_audio.clear()
                 speaker.sequence = speaker.decoder = None
                 speaker.last_audio = 0
         recording.excluded.add(user_id)
+        recording.add_marker("exclude", user_id=user_id)
 
     def level_snapshot(self, now):
         levels = {}
@@ -944,7 +1038,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 or received_at < recording.started_at or self.channel.id != recording.channel_id):
             return
         recording.rtp_received += 1
-        sequence, _, ssrc = struct.unpack_from(">HII", packet, 2)
+        sequence, timestamp, ssrc = struct.unpack_from(">HII", packet, 2)
         speaker = self.speakers.get(ssrc)
         if speaker is None or speaker.user_id in recording.excluded:
             return
@@ -956,6 +1050,8 @@ class TranscribingVoiceClient(discord.VoiceClient):
         if speaker.sequence is not None and now - speaker.last_audio < RTP_RESYNC_SECONDS:
             advance = (sequence - speaker.sequence) % 65536
             if advance == 0 or advance >= 32768:
+                speaker.jitter.pop(sequence, None)
+                recording.rtp_duplicates += 1
                 return
 
         # RTP-size mode authenticates the clear header, including the extension
@@ -983,9 +1079,103 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 opus = opus[:-opus[-1]]
             if not opus:
                 return
-            if opus == b"\xf8\xff\xfe":
-                speaker.recent_audio.append((now, b""))
+        except (CryptoError, ValueError, RuntimeError, discord.opus.OpusError):
+            recording.rtp_errors += 1
+            if recording.rtp_errors == 1:
+                log.debug("First voice packet decode failure of this recording", exc_info=True)
+            return
+        self._accept_frame(recording, speaker, sequence, timestamp, opus, received_at)
+
+    def _accept_frame(self, recording, speaker, sequence, timestamp, opus, received_at):
+        """Decode immediately when in order, otherwise hold briefly for reordering."""
+        last = speaker.sequence
+        if last is None or received_at - speaker.last_audio >= RTP_RESYNC_SECONDS:
+            # A new talk spurt resets ordering; discard anything left over from
+            # the previous one instead of joining unrelated packets.
+            self._reset_jitter(speaker)
+            speaker.highest_sequence = sequence
+            self._decode_frame(recording, speaker, sequence, timestamp, opus, received_at)
+            return
+        if sequence in speaker.jitter:
+            recording.rtp_duplicates += 1
+            return
+        if speaker.highest_sequence is None:
+            speaker.highest_sequence = sequence
+        else:
+            ahead = (sequence - speaker.highest_sequence) % 65536
+            if 0 < ahead < 32768:
+                speaker.highest_sequence = sequence
+            else:
+                recording.rtp_reordered += 1
+        speaker.jitter[sequence] = (timestamp, opus, received_at)
+        self._release_contiguous(recording, speaker)
+        if not speaker.jitter:
+            return
+        newest = max((seq - speaker.sequence) % 65536 for seq in speaker.jitter)
+        if newest > RTP_JITTER_FRAMES:
+            # The gap is too large to be ordinary reordering. Release what we
+            # have in order and account for the missing frames as lost.
+            self._release_buffered(recording, speaker)
+        elif speaker.jitter_timer is None:
+            speaker.jitter_timer = self.loop.call_later(
+                RTP_JITTER_SECONDS, self._release_jitter, speaker
+            )
+
+    def _release_contiguous(self, recording, speaker):
+        while speaker.sequence is not None:
+            next_sequence = (speaker.sequence + 1) % 65536
+            frame = speaker.jitter.pop(next_sequence, None)
+            if frame is None:
                 return
+            self._decode_frame(recording, speaker, next_sequence, *frame)
+
+    def _release_buffered(self, recording, speaker):
+        self._cancel_jitter_timer(speaker)
+        while speaker.jitter and speaker.sequence is not None:
+            sequence = min(speaker.jitter, key=lambda seq: (seq - speaker.sequence) % 65536)
+            gap = (sequence - speaker.sequence - 1) % 65536
+            if gap:
+                recording.rtp_lost += gap
+                recording.add_marker(
+                    "gap", f"{gap} packet(s) missing", at=speaker.jitter[sequence][2],
+                    user_id=speaker.user_id,
+                )
+            self._decode_frame(recording, speaker, sequence, *speaker.jitter.pop(sequence))
+
+    def _release_jitter(self, speaker):
+        speaker.jitter_timer = None
+        recording = self.recording
+        if recording is None or not any(entry is speaker for entry in self.speakers.values()):
+            speaker.jitter.clear()
+            return
+        self._release_buffered(recording, speaker)
+
+    @staticmethod
+    def _cancel_jitter_timer(speaker):
+        if speaker.jitter_timer is not None:
+            speaker.jitter_timer.cancel()
+            speaker.jitter_timer = None
+
+    def _reset_jitter(self, speaker):
+        self._cancel_jitter_timer(speaker)
+        speaker.jitter.clear()
+        speaker.highest_sequence = None
+
+    def _drain_jitter(self, speaker):
+        recording = self.recording
+        if recording is not None and speaker.jitter:
+            self._release_buffered(recording, speaker)
+        self._reset_jitter(speaker)
+
+    def _decode_frame(self, recording, speaker, sequence, timestamp, opus, received_at):
+        now = received_at
+        # Mark the frame consumed even if decoding fails, so a recovery packet
+        # cannot stall every later frame waiting for this sequence number.
+        speaker.sequence = sequence
+        if opus == b"\xf8\xff\xfe":
+            speaker.recent_audio.append((now, b""))
+            return
+        try:
             session = self._connection.dave_session
             if self._connection.dave_protocol_version:
                 if session is None or not session.ready:
@@ -994,7 +1184,8 @@ class TranscribingVoiceClient(discord.VoiceClient):
             if speaker.decoder is None:
                 speaker.decoder = _recording_decoder()
             pcm = speaker.decoder.decode(opus)
-        except (CryptoError, ValueError, RuntimeError, discord.opus.OpusError):
+        except (CryptoError, ValueError, RuntimeError, discord.opus.OpusError,
+                discord.opus.OpusNotLoaded):
             recording.rtp_errors += 1
             if recording.rtp_errors == 1:
                 log.debug("First voice packet decode failure of this recording", exc_info=True)
@@ -1004,7 +1195,6 @@ class TranscribingVoiceClient(discord.VoiceClient):
         recording.last_decoded_at = now
         if now - speaker.last_audio >= recording.pause_seconds:
             self._flush(speaker, force=True)
-        speaker.sequence = sequence
         speaker.last_audio = now
         speaker.recent_audio.append((now, pcm))
         while now - speaker.recent_audio[0][0] > LEVEL_WINDOW:
@@ -1066,6 +1256,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
 
     def _clear_speakers(self):
         for speaker in self.speakers.values():
+            self._drain_jitter(speaker)
             self._flush(speaker, force=True)
         self.speakers.clear()
 
@@ -1075,6 +1266,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
             self.timer.cancel()
             try:
                 for speaker in self.speakers.values():
+                    self._drain_jitter(speaker)
                     self._flush(speaker, force=True)
                     speaker.sequence = None
                     speaker.decoder = None

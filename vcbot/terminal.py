@@ -1,14 +1,17 @@
 """Interactive, in-process command console for a connected Discord client."""
 
 import asyncio
+import posixpath
 import re
 from types import SimpleNamespace
 
 import discord
 from discord.ext import commands
 from prompt_toolkit import PromptSession
+from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.patch_stdout import patch_stdout
 
+from .destinations import read_favorites
 from .navigation import VoiceTree
 
 CHANNEL_ID = re.compile(r"[0-9]{1,20}")
@@ -50,6 +53,51 @@ class TerminalContext(commands.Context):
                 file.close()
 
 
+class ConsoleCompleter(Completer):
+    """Complete local controls, tree paths, joins, and favorite aliases."""
+
+    def __init__(self, console):
+        self.console = console
+
+    def get_completions(self, document, complete_event):
+        text = document.text_before_cursor
+        head, separator, fragment = text.rpartition(" ")
+        try:
+            if not separator:
+                lead = ""
+                base = text
+                if self.console.prefix and text.startswith(self.console.prefix):
+                    lead = self.console.prefix
+                    base = text[len(lead):]
+                for name in self.console.completion_commands():
+                    if name.casefold().startswith(base.casefold()):
+                        yield Completion(lead + name, start_position=-len(text))
+                return
+            words = head.split()
+            if not words:
+                return
+            command = words[-1].removeprefix(self.console.prefix)
+            if command in (":cd", ":ls"):
+                candidates = self.console.completion_paths(fragment)
+            elif command == "join":
+                candidates = self.console.completion_joins(fragment)
+            elif (len(words) >= 2 and words[-2].removeprefix(self.console.prefix) == "favorite"
+                  and command in ("remove", "rm")):
+                candidates = self.console.completion_favorites(at=False)
+            else:
+                return
+            seen = set()
+            folded = fragment.casefold()
+            for candidate in candidates:
+                if candidate in seen or not candidate.casefold().startswith(folded):
+                    continue
+                seen.add(candidate)
+                yield Completion(candidate, start_position=-len(fragment))
+        except Exception:
+            # Completion is a convenience and must never break the prompt.
+            return
+
+
 class Terminal:
     def __init__(self, bot, prefix, *, reply=write_reply):
         self.bot = bot
@@ -57,10 +105,15 @@ class Terminal:
         self.channel = NO_CHANNEL
         self.tree = VoiceTree(bot)
         self.reply = reply
+        self._dir_cache = {}
 
     async def run(self):
         await self.bot.wait_until_ready()
-        session = PromptSession()
+        session = PromptSession(completer=ConsoleCompleter(self), complete_while_typing=True)
+        try:
+            self.cache_directory(self.tree.cwd, await self.tree.entries(self.tree.cwd))
+        except (ValueError, discord.HTTPException):
+            pass
         self.reply(
             "Browse with :ls, :cd <directory>, and :pwd. Join a listed channel with join <name or ID>.\n"
             "Other local commands: help, :use <channel ID or link>, :use clear, :where, :quit."
@@ -101,9 +154,16 @@ class Terminal:
             directory = await self.tree.directory(path or ("/" if control == ":cd" else "."))
             if control == ":cd":
                 self.tree.cwd = directory
+                if directory and directory[-1].kind != "dms":
+                    try:
+                        entries = await self.tree.entries(directory)
+                    except (ValueError, discord.HTTPException):
+                        entries = []
+                    self.cache_directory(directory, entries)
                 self.reply(_terminal_label(self.tree.path))
                 return
             entries = await self.tree.entries(directory, refresh=True)
+            self.cache_directory(directory, entries)
         except ValueError as error:
             self.reply(str(error))
             return
@@ -120,6 +180,56 @@ class Terminal:
                     folder = "/".join(str(node.id) if node.id is not None else node.name for node in directory)
                     target = f"/{folder}/{target}"
                 self.reply(f"{name}{suffix}  ({self.prefix}join {target})")
+
+    def cache_directory(self, directory, entries):
+        """Remember one directory's entry names and IDs for prompt completion."""
+        key = posixpath.normpath(VoiceTree.format_path(directory))
+        tokens = [".", ".."] if directory else []
+        for entry in entries:
+            suffix = "" if entry.channel is not None else "/"
+            tokens.append(entry.name + suffix)
+            if entry.id is not None:
+                tokens.append(str(entry.id) + suffix)
+        self._dir_cache[key] = sorted(set(tokens), key=str.casefold)
+        return tokens
+
+    def completion_commands(self):
+        names = {":cd", ":ls", ":pwd", ":quit", ":use", ":where"}
+        names.update(self.bot.all_commands)
+        return sorted(names)
+
+    def completion_favorites(self, *, at=True):
+        user = self.bot.user
+        if user is None:
+            return []
+        try:
+            favorites = read_favorites(user.id)
+        except ValueError:
+            return []
+        return [f"@{alias}" if at else alias for alias in sorted(favorites, key=str.casefold)]
+
+    def _completion_directory(self, fragment):
+        current = posixpath.normpath(self.tree.path)
+        if "/" not in fragment:
+            return current, ""
+        parent = fragment[:fragment.rfind("/")]
+        prefix = fragment[:fragment.rfind("/") + 1]
+        if fragment.startswith("/"):
+            directory = posixpath.normpath("/" + parent.lstrip("/")) if parent else "/"
+        else:
+            directory = posixpath.normpath(posixpath.join(current, parent)) if parent else current
+        return directory, prefix
+
+    def completion_paths(self, fragment):
+        directory, prefix = self._completion_directory(fragment)
+        return [prefix + token for token in self._dir_cache.get(directory, ())]
+
+    def completion_joins(self, fragment):
+        candidates = self.completion_paths(fragment)
+        leaves = [candidate for candidate in candidates if not candidate.endswith("/")]
+        if "/" not in fragment:
+            leaves += self.completion_favorites()
+        return leaves
 
     def show_channel(self):
         if self.channel is NO_CHANNEL:

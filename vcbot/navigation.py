@@ -24,10 +24,14 @@ class VoiceTree:
 
     @property
     def path(self):
+        return self.format_path(self.cwd)
+
+    @staticmethod
+    def format_path(directory):
         # Reserved path components remain addressable by ID.
         return "/" + "/".join(
             str(entry.id) if entry.via_id or "/" in entry.name or entry.name in ("", ".", "..") else entry.name
-            for entry in self.cwd
+            for entry in directory
         )
 
     async def entries(self, directory, *, refresh=False):

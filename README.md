@@ -168,7 +168,10 @@ The terminal and Discord share voice connections. If your current conversation
 has no voice route and exactly one call is connected, commands such as `record`,
 `stop`, and `leave` use that call, regardless of where you joined. If several
 calls are connected, use the destination or the conversation that joined the call.
-Discord `>log` replies stay scoped to the conversation's own voice route.
+Voice lifecycle work is serialized per guild or private call, so a slow connect
+or disconnect in one server does not block another call. Discord `>log` replies
+stay scoped to the conversation's own voice route, while terminal `>log` keeps
+the last recording from that terminal even after `:use` changes or leaving voice.
 
 WAV tracks start as `<speaker_id>.wav` and continue as
 `<speaker_id>.part0002.wav`, and so on, before reaching the WAV format limit.
@@ -207,6 +210,9 @@ other users can invoke `@mention >tts ...`.
 | `>vad` | Toggle Silero VAD on or off. Applies to the active recording immediately and becomes the default for later recordings. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
 | `>sessions [list]` or `>sessions show <session ID> [lines]` | Browse saved recordings and read transcripts in the local terminal, even after leaving voice. |
+| `>mark <label>` | Add a bookmark to the active recording's capture-relative timeline. |
+| `>export [session ID] [srt\|vtt\|json]` | Export a saved transcript with timestamps and markers. Defaults to SRT and the active or latest session. |
+| `>retranscribe [session ID] [--model M] [--language L] [--speaker ID] [--from TIME] [--to TIME]` | Re-run Whisper over archived speaker WAVs, optionally for one speaker or time range, into a timestamped variant. |
 | `>stop` | Finish writing the recording and transcript without leaving voice. |
 | `>leave` | Disconnect immediately. Any active recording keeps finalizing its transcript in the background; use `>stop` first if you want to wait for it. |
 
@@ -215,7 +221,23 @@ filters by voice channel, WAV track owner, and inclusive UTC start date. The
 list defaults to 20 results (`--limit` accepts up to 100). Copy a session ID
 into `sessions show <ID>` to read its last 50 transcript lines. Older
 recordings without a status file appear as `archived`; recordings left open
-after a process exit appear as `interrupted`.
+after a process exit appear as `interrupted`. `>sessions show` also lists the
+latest gap, reconnect, exclusion, and bookmark entries from the session
+timeline.
+
+Timestamped transcript segments are stored in `segments.jsonl` beside each
+recording, and timeline events in `markers.jsonl`. Exports combine both:
+`>export srt`, `>export vtt`, and `>export json` write `transcript.srt`,
+`transcript.vtt`, or `transcript.json` in the session directory. In Discord the
+file is attached to the reply. Retranscription writes each run to
+`retranscriptions/<timestamp>-<model>-<language>-<range>/` with its own
+transcript, segments, markers, speaker names, and request settings, leaving the
+original recording untouched. Times accept seconds, `MM:SS`, or `HH:MM:SS`.
+
+The local prompt completes command names, `:cd`/`:ls` paths, channel names,
+and saved `@favorite` aliases. Browse with `:ls`, `:cd`, and `:pwd`; press Tab
+to complete. The live Textual dashboard shows per-speaker level meters and
+binds F2 to pause/resume, F3 to skip, and F4 to clear the pending queue.
 
 In a server, try `>join General Voice` or pass a channel mention or ID. With
 no argument, `>join` uses the voice channel whose chat you are typing in
@@ -251,9 +273,10 @@ Recording also leaves 6 dB of headroom inside the Opus decoder before saving
   where voice commands will go. If Discord shows you in voice but the bot has
   no connection, run `>join` to establish its audio session.
 - Run `>diagnostics` while recording to see whether voice packets arrive and
-  decode. The decoded count excludes Discord's silence packets; a low count
-  while nobody is speaking is normal. Opus may report "not loaded yet" before
-  the first use.
+  decode. The decoded count excludes Discord's silence packets; reordered,
+  lost, and duplicate RTP frames are counted separately. A low count while
+  nobody is speaking is normal. `>record` checks for libopus up front and
+  reports a missing library instead of starting a silent recording.
 - Start with `vcbot --debug` for command, voice, playback,
   and recording logs in the terminal.
 

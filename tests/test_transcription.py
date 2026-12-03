@@ -18,6 +18,10 @@ import numpy as np
 
 from vcbot import config, transcription as t, whisper_backend
 from vcbot.archive import find_session
+from vcbot.exports import (
+    read_markers,
+    read_segments,
+)
 from vcbot.vendor.whisper_streaming.whisper_online import (
     ASRBase,
     FasterWhisperASR,
@@ -311,6 +315,23 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
                 await recording.finish()
         self.assertEqual(recording.transcript_lines, 2)
         self.assertEqual(recording.transcript_path.read_text(), "User (1): echo test\n" * 2)
+
+    async def test_segments_and_markers_are_capture_relative(self):
+        recording = t.Recording(self.channel, "base")
+        with patch.object(recording, "_transcribe_chunk", return_value="hello"):
+            recording.save_chunk(1, bytes(3840))
+            recording.mark("intro")
+            await asyncio.wait_for(recording.finish(), 5)
+        segments = read_segments(recording.directory)
+        self.assertEqual(len(segments), 1)
+        self.assertEqual(segments[0]["speaker"], 1)
+        self.assertEqual(segments[0]["text"], "hello")
+        self.assertGreaterEqual(segments[0]["start"], 0)
+        self.assertAlmostEqual(segments[0]["end"] - segments[0]["start"], 3840 / t.PCM_BYTES_PER_SECOND)
+        kinds = [marker["kind"] for marker in read_markers(recording.directory)]
+        self.assertEqual(kinds[0], "recording-start")
+        self.assertIn("mark", kinds)
+        self.assertEqual(kinds[-1], "recording-end")
 
     async def test_transcript_write_error_reported_after_drain(self):
         recording = t.Recording(self.channel, "base")

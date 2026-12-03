@@ -100,8 +100,9 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         settings = config.Settings()
         self.enterContext(patch.object(config, "settings", settings))
         self.enterContext(patch.multiple(
-            app, voice_lock=asyncio.Lock(), COMMAND_PREFIX=settings.prefix, preparing_playback=set(),
-            preparing_recording={}, last_recorded_channel={}, remote_voice_clients=WeakValueDictionary(),
+            app, COMMAND_PREFIX=settings.prefix, preparing_playback=set(),
+            preparing_recording={}, last_recorded_channel={}, last_terminal_recording=None,
+            remote_voice_clients=WeakValueDictionary(),
             playback_labels=WeakKeyDictionary(), playback_queues=WeakKeyDictionary(), vad_default=False,
         ))
         author = SimpleNamespace(id=1)
@@ -449,6 +450,47 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ctx.send.await_args.args[0], "ROCm available")
         self.assertFalse(self.ctx.send.await_args.kwargs["allowed_mentions"].everyone)
 
+    async def test_record_reports_missing_opus_before_starting_session(self):
+        self.ctx.bot.voice_client = self.voice
+        self.voice.start_recording.side_effect = app.RecordingUnavailable(
+            "Opus decoding is unavailable. Install libopus."
+        )
+        await self.invoke_command("record", model="--audio-only")
+        self.assertIn("Opus decoding is unavailable", self.ctx.send.await_args.args[0])
+        self.assertFalse(app.preparing_recording)
+
+    async def test_stalled_disconnect_does_not_block_another_guild(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def disconnect(*args, **kwargs):
+            started.set()
+            await release.wait()
+
+        guild_a, guild_b = SimpleNamespace(id=1), SimpleNamespace(id=2)
+        voice_a = Mock(guild=guild_a, channel=SimpleNamespace(id=10, guild=guild_a), recording=None, finishing=None)
+        voice_b = Mock(guild=guild_b, channel=SimpleNamespace(id=20, guild=guild_b), recording=None, finishing=None)
+        voice_a.disconnect = AsyncMock(side_effect=disconnect)
+        voice_b.is_playing.return_value = True
+        bot = SimpleNamespace(user=self.ctx.author, voice_client=None, voice_clients=[])
+        ctx_a = SimpleNamespace(
+            author=self.ctx.author, bot=bot, guild=guild_a, voice_client=voice_a,
+            channel=SimpleNamespace(id=10, guild=guild_a), send=AsyncMock(),
+        )
+        ctx_b = SimpleNamespace(
+            author=self.ctx.author, bot=bot, guild=guild_b, voice_client=voice_b,
+            channel=SimpleNamespace(id=20, guild=guild_b), send=AsyncMock(),
+        )
+        leaving = asyncio.create_task(app.leave.callback(ctx_a))
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            await asyncio.wait_for(app.pause.callback(ctx_b), 1)
+        finally:
+            release.set()
+            await asyncio.wait_for(leaving, 1)
+        voice_b.pause.assert_called_once()
+        self.assertIn("Disconnected from voice", ctx_a.send.await_args.args[0])
+
     async def test_models_lists_only_names_returned_by_active_backend(self):
         with patch.object(app, "recording_models", return_value=["tiny", "base"]):
             await self.invoke_command("models")
@@ -479,3 +521,49 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.ctx.command = app.join
         await app.on_command_error(self.ctx, commands.CommandInvokeError(TimeoutError()))
         self.ctx.send.assert_awaited_once_with("The voice operation timed out.")
+
+    async def test_mark_requires_an_active_recording(self):
+        self.ctx.bot.voice_client = self.voice
+        self.ctx.bot.voice_clients = [self.voice]
+        self.voice.recording = None
+        await self.invoke_command("mark", label="intro")
+        self.assertIn("No active recording", self.ctx.send.await_args.args[0])
+
+    async def test_mark_reports_capture_relative_time(self):
+        self.ctx.bot.voice_client = self.voice
+        self.ctx.bot.voice_clients = [self.voice]
+        self.voice.recording = Mock(directory=SimpleNamespace(name="session"))
+        self.voice.recording.mark.return_value = {"label": "intro", "time": 65.2}
+        await self.invoke_command("mark", label=" intro ")
+        self.voice.recording.mark.assert_called_once_with(" intro ")
+        self.assertIn("00:01:05", self.ctx.send.await_args.args[0])
+        self.assertIn("intro", self.ctx.send.await_args.args[0])
+
+    async def test_export_attaches_vtt_for_a_session_id(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        session = root / "20260101T000000Z-17-abc"
+        session.mkdir()
+        (session / "transcript.txt").write_text("User (1): hello\n", encoding="utf-8")
+        (session / "segments.jsonl").write_text(
+            '{"start": 0, "end": 1, "speaker": 1, "name": "User", "text": "hello"}\n',
+            encoding="utf-8",
+        )
+        with patch.object(config, "settings", config.Settings(recordings_dir=root)):
+            await self.invoke_command("export", args=f"{session.name} vtt")
+        attachment = self.ctx.send.await_args.kwargs["file"]
+        self.addCleanup(attachment.close)
+        self.assertEqual(attachment.filename, "transcript.vtt")
+        self.assertIn("WEBVTT", attachment.fp.read().decode())
+        self.assertTrue((session / "transcript.vtt").is_file())
+
+    async def test_retranscribe_refuses_the_active_recording(self):
+        self.ctx.bot.voice_client = self.voice
+        self.ctx.bot.voice_clients = [self.voice]
+        self.voice.recording = SimpleNamespace(directory=Path("session"))
+        await self.invoke_command("retranscribe")
+        self.assertIn("Stop the active recording", self.ctx.send.await_args.args[0])
+
+    async def test_retranscribe_rejects_invalid_time_range_with_usage(self):
+        await self.invoke_command("retranscribe", args="session --from 2:00 --to 1:00")
+        self.assertIn("Invalid retranscription options", self.ctx.send.await_args.args[0])
+        self.assertIn("--from TIME", self.ctx.send.await_args.args[0])

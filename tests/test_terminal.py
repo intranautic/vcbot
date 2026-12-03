@@ -10,11 +10,13 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from weakref import WeakValueDictionary
 
 import discord
+from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from vcbot import main as app, terminal
 from vcbot.archive import AUDIO_ONLY_MARKER, write_status
+from vcbot.navigation import Entry
 
 
 class TerminalTests(unittest.IsolatedAsyncioTestCase):
@@ -32,7 +34,7 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.send_message = self.enterContext(patch.object(self.bot.http, "send_message", new_callable=AsyncMock))
         self.enterContext(patch.multiple(
             app, COMMAND_PREFIX=">", remote_voice_clients=WeakValueDictionary(),
-            voice_lock=asyncio.Lock(), preparing_recording={}, last_recorded_channel={},
+            preparing_recording={}, last_recorded_channel={}, last_terminal_recording=None,
         ))
 
     async def asyncTearDown(self):
@@ -87,14 +89,27 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_help_and_log_commands_write_locally(self):
         await self.console.execute("help")
         await self.console.execute(">ping")
+        root = Path(self.enterContext(TemporaryDirectory()))
+        (root / "transcript.txt").write_text("line\n", encoding="utf-8")
         transcript = "transcript " * 210 + "\x1b[2J"
-        with patch.object(app, "transcript_tail", return_value=transcript) as tail:
+        with patch.object(app, "last_terminal_recording", root), \
+             patch.object(app, "transcript_tail", return_value=transcript) as tail:
             await self.console.execute("log 12")
         self.assertIn("Pong!", self.output.getvalue())
         self.assertIn("Show the Discord gateway latency", self.output.getvalue())
         self.assertIn(transcript.removesuffix("\x1b[2J"), self.output.getvalue())
         self.assertNotIn("\x1b", self.output.getvalue())
-        tail.assert_called_once_with(0, 12, None)
+        tail.assert_called_once_with(0, 12, root / "transcript.txt")
+
+    async def test_terminal_log_uses_last_recording_after_voice_disconnects(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        directory = root / "20261202T120000Z-17-test"
+        directory.mkdir()
+        (directory / "transcript.txt").write_text("kept after leave\n", encoding="utf-8")
+        self.console.channel = SimpleNamespace(id=999, guild=None)
+        with patch.object(app, "last_terminal_recording", directory):
+            await self.console.execute("log 5")
+        self.assertIn("kept after leave", self.output.getvalue())
 
     async def test_prefix_that_overlaps_command_name(self):
         self.console.prefix = "p"
@@ -186,6 +201,7 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(app, "prepare_model", return_value="cpu"):
             await self.console.execute(">record base")
         voice.start_recording.assert_called_once_with("base", language="en", vad=app.vad_default)
+        self.assertEqual(app.last_terminal_recording, voice.start_recording.return_value.directory)
         self.assertIn("Recording audio and transcribing a DM call", self.output.getvalue())
 
     async def test_terminal_join_can_be_recorded_from_discord_without_routing_transcript(self):
@@ -299,6 +315,31 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         for channel in (dm, group):
             channel.connect.assert_awaited_once()
             self.assertFalse(channel.connect.await_args.kwargs["ring"])
+
+    async def test_prompt_completes_commands_paths_joins_and_favorites(self):
+        def complete(text):
+            completer = terminal.ConsoleCompleter(self.console)
+            return {completion.text for completion in completer.get_completions(
+                Document(text, len(text)), None
+            )}
+
+        self.console.cache_directory((), [
+            Entry("guilds", "guilds"), Entry("dms", "dms"),
+            Entry("General", "channel", 5, SimpleNamespace()),
+        ])
+        self.console.cache_directory((Entry("guilds", "guilds"),), [Entry("Test", "guild", 10)])
+        with patch.object(terminal, "read_favorites", return_value={"home": [1, 2]}):
+            self.assertIn("guilds/", complete(":cd gu"))
+            self.assertEqual({":ls", ":cd", ":pwd", ":use", ":where", ":quit"} - complete(":"), set())
+            self.assertIn("sessions", complete("ses"))
+            self.assertIn(">sessions", complete(">ses"))
+            self.assertIn("guilds/Test/", complete(":cd guilds/"))
+            self.assertIn("guilds/10/", complete(":cd guilds/"))
+            self.assertIn("General", complete("join Ge"))
+            self.assertIn("5", complete("join 5"))
+            self.assertIn("@home", complete("join @h"))
+            self.assertIn("home", complete("favorite remove h"))
+            self.assertNotIn("@home", complete("favorite remove h"))
 
     async def test_prompt_accepts_input_and_exits(self):
         with create_pipe_input() as pipe:

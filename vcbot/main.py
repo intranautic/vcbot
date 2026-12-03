@@ -23,8 +23,17 @@ import yt_dlp
 from discord.ext import commands
 
 from . import config
-from .archive import find_session, list_sessions, parse_listing
+from .archive import AUDIO_ONLY_MARKER, find_session, list_sessions, parse_listing
 from .destinations import favorite_name, joinable_voice_channels, read_favorites, write_favorites
+from .exports import (
+    EXPORT_FORMATS,
+    RETRANSCRIPTIONS,
+    export_text,
+    format_timestamp,
+    parse_retranscribe,
+    read_markers,
+    retranscribe_session,
+)
 from .speech import (
     VOICE_PATTERN,
     available_voices,
@@ -37,6 +46,7 @@ from .terminal import TerminalContext
 from .transcription import (
     LEVEL_WINDOW,
     PCM_BYTES_PER_SECOND,
+    RecordingUnavailable,
     TranscribingVoiceClient,
     input_level,
     prepare_model,
@@ -88,14 +98,33 @@ bot = SelfBot(
     help_command=EphemeralHelpCommand(),
     user_bot=True,
 )
-voice_lock = asyncio.Lock()
 preparing_playback = set()
 playback_labels = WeakKeyDictionary()
 playback_queues = WeakKeyDictionary()
 preparing_recording = {}
 last_recorded_channel = {}
+last_terminal_recording = None
 remote_voice_clients = WeakValueDictionary()
 vad_default = config.settings.whisper_vad
+# One lifecycle lock per voice connection. A stalled Discord connect in one
+# guild must not block pause/skip/leave on another guild or a private call.
+_voice_locks = {}
+
+
+def voice_lifecycle_lock(*, voice=None, guild=None, channel=None):
+    """Return the lifecycle lock for the connection a command will touch."""
+    if voice is not None:
+        target_guild = getattr(voice, "guild", None)
+    elif channel is not None:
+        target_guild = getattr(channel, "guild", None)
+    else:
+        target_guild = guild
+    key = ("guild", target_guild.id) if target_guild is not None else ("private",)
+    loop = asyncio.get_running_loop()
+    entry = _voice_locks.get(key)
+    if entry is None or entry[0] is not loop:
+        entry = _voice_locks[key] = (loop, asyncio.Lock())
+    return entry[1]
 
 
 @dataclass(slots=True)
@@ -241,7 +270,9 @@ async def start_playback(
     ctx, load_source, *, signal_type, busy_message, missing_message=None, label=None, queued_voice=None,
 ):
     """Reserve one playback slot while the source is prepared off the event loop."""
-    async with voice_lock:
+    candidate = queued_voice[0] if queued_voice else voice_in_context(ctx)
+    lock = voice_lifecycle_lock(voice=candidate, guild=ctx.guild)
+    async with lock:
         voice, queue = queued_voice if queued_voice else (voice_in_context(ctx), None)
         if not voice or not voice.is_connected() or (
             queue is not None and (
@@ -263,7 +294,7 @@ async def start_playback(
         except asyncio.CancelledError:
             preparation.add_done_callback(_discard_prepared_audio)
             raise
-        async with voice_lock:
+        async with lock:
             if (not voice.is_connected() or voice.channel.id != channel_id
                     or (queue is None and voice_in_context(ctx) is not voice)):
                 raise ValueError("The voice connection changed. Join voice here and retry.")
@@ -464,7 +495,8 @@ async def join(ctx: commands.Context, *, target: str = ""):
         guild = None
         options = {"ring": False}
 
-    async with voice_lock:
+    lock = voice_lifecycle_lock(channel=channel)
+    async with lock:
         voice = guild.voice_client if guild else ctx.bot.voice_client
         if voice and (getattr(voice.channel, "id", None) != channel.id or not voice.is_connected()):
             _discard_queue(voice)
@@ -960,7 +992,8 @@ def _queue_label(target):
 @bot.command()
 async def pause(ctx: commands.Context):
     """Pause the current voice playback."""
-    async with voice_lock:
+    lock = voice_lifecycle_lock(voice=voice_in_context(ctx), guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         if not voice or not voice.is_connected() or not voice.is_playing():
             await ctx.send("No audio is currently playing here.")
@@ -972,7 +1005,8 @@ async def pause(ctx: commands.Context):
 @bot.command()
 async def resume(ctx: commands.Context):
     """Resume paused voice playback."""
-    async with voice_lock:
+    lock = voice_lifecycle_lock(voice=voice_in_context(ctx), guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         if not voice or not voice.is_connected() or not voice.is_paused():
             await ctx.send("Playback is not paused here.")
@@ -985,7 +1019,8 @@ async def resume(ctx: commands.Context):
 @bot.command()
 async def skip(ctx: commands.Context):
     """Stop the current voice or TTS playback without leaving the call."""
-    async with voice_lock:
+    lock = voice_lifecycle_lock(voice=voice_in_context(ctx), guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         if not voice or not voice.is_connected() or not (voice.is_playing() or voice.is_paused()):
             await ctx.send("No audio is currently playing here.")
@@ -1161,6 +1196,7 @@ async def _record_exclusion(ctx, action, target):
 @bot.command(usage="[model/options | --audio-only | exclude <user> | include <user> | excluded]")
 async def record(ctx: commands.Context, *, model: str = None):
     """Record audio with optional Whisper transcription."""
+    global last_terminal_recording
     words = (model or "").split(maxsplit=1)
     if words and words[0].lower() in ("exclude", "include", "excluded"):
         await _record_exclusion(ctx, words[0].lower(), words[1].strip() if len(words) > 1 else "")
@@ -1179,7 +1215,9 @@ async def record(ctx: commands.Context, *, model: str = None):
     if model_name is not None and model_name.endswith(".en"):
         language = "en"
 
-    async with voice_lock:
+    voice = voice_in_context(ctx)
+    lock = voice_lifecycle_lock(voice=voice, guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         if not voice or not voice.is_connected():
             await ctx.send(join_hint(ctx))
@@ -1202,17 +1240,23 @@ async def record(ctx: commands.Context, *, model: str = None):
             if preparing_recording[voice]:
                 await ctx.send(str(error))
             return
-        async with voice_lock:
+        async with lock:
             if not preparing_recording[voice]:
                 return
             if not voice.is_connected() or voice_in_context(ctx) is not voice or voice.channel.id != channel_id:
                 await ctx.send("The voice connection changed while Whisper was loading. Join voice here and retry.")
                 return
-            session = voice.start_recording(model_name, language=language, vad=vad)
+            try:
+                session = voice.start_recording(model_name, language=language, vad=vad)
+            except RecordingUnavailable as error:
+                await ctx.send(str(error))
+                return
             if conversation_voice(ctx) is voice:
                 last_recorded_channel[ctx.channel.id] = voice.channel.id
             elif isinstance(ctx, TerminalContext):
                 last_recorded_channel[0] = voice.channel.id
+            if isinstance(ctx, TerminalContext):
+                last_terminal_recording = session.directory
             destination = voice_destination(ctx, voice.channel)
             logger.debug(
                 "Recording started (channel=%s, model=%s, language=%s, vad=%s, device=%s)",
@@ -1234,11 +1278,29 @@ async def record(ctx: commands.Context, *, model: str = None):
     )
 
 
+@bot.command(usage="<label>")
+async def mark(ctx: commands.Context, *, label: str = ""):
+    """Add a labelled bookmark to the active recording timeline."""
+    voice = voice_in_context(ctx)
+    recording = voice.recording if voice is not None else None
+    if recording is None:
+        await ctx.send(f"No active recording here. Start one with `{COMMAND_PREFIX}record` first.")
+        return
+    try:
+        marker = recording.mark(label)
+    except ValueError as error:
+        await ctx.send(str(error))
+        return
+    await ctx.send(f"Marked `{marker['label']}` at **{format_timestamp(marker['time'])}** "
+                   f"in `{recording.directory.name}`.")
+
+
 @bot.command()
 async def vad(ctx: commands.Context):
     """Toggle voice activity detection for the active recording and later ones."""
     global vad_default
-    async with voice_lock:
+    lock = voice_lifecycle_lock(voice=voice_in_context(ctx), guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         recording = voice.recording if voice is not None else None
         if recording is not None and recording.audio_only:
@@ -1274,8 +1336,19 @@ async def sessions(ctx: commands.Context, *, args: str = ""):
             count = int(words[2]) if len(words) == 3 else 50
             text = ("Audio-only recording. Per-speaker WAVs are in the session directory." if session.audio_only
                     else await asyncio.to_thread(transcript_tail, session.channel_id, count, session.transcript))
-            await ctx.send(f"{session.directory.name} · {await session_status(session)}\n"
-                           f"{text or 'No transcription lines yet.'}")
+            markers = await asyncio.to_thread(read_markers, session.directory)
+            marker_lines = []
+            for marker in markers[-50:]:
+                try:
+                    when = format_timestamp(marker["time"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                label = f": {marker['label']}" if marker.get("label") else ""
+                marker_lines.append(f"[{when}] {marker.get('kind', 'marker')}{label}")
+            detail = text or "No transcription lines yet."
+            if marker_lines:
+                detail += "\n\n**Timeline**\n" + "\n".join(marker_lines)
+            await ctx.send(f"{session.directory.name} · {await session_status(session)}\n{detail}")
             return
 
         filters = parse_listing(words[1:] if words and words[0] == "list" else words)
@@ -1296,23 +1369,150 @@ async def sessions(ctx: commands.Context, *, args: str = ""):
     await _send_lines(ctx, "Recording sessions (newest first)", lines or ["No matching recordings."])
 
 
+async def _session_directory(ctx, session_id):
+    if session_id:
+        session = await asyncio.to_thread(find_session, config.settings.recordings_dir, session_id)
+        if session is None:
+            raise ValueError("No recording found for that session ID.")
+        return session
+    voice = voice_in_context(ctx)
+    if voice is not None and voice.recording is not None:
+        return voice.recording
+    if isinstance(ctx, TerminalContext) and last_terminal_recording is not None:
+        session = await asyncio.to_thread(
+            find_session, config.settings.recordings_dir, last_terminal_recording.name,
+        )
+        if session is not None:
+            return session
+    raise ValueError("Choose a session with `sessions`, or pass its ID.")
+
+
+@bot.command(usage="[session ID] [srt|vtt|json]")
+async def export(ctx: commands.Context, *, args: str = ""):
+    """Export a recording as SRT, WebVTT, or JSON with timestamps and markers."""
+    words = args.split()
+    fmt = "srt"
+    if words and words[-1].lower() in EXPORT_FORMATS:
+        fmt = words.pop().lower()
+    if len(words) > 1:
+        await ctx.send(f"Usage: `{COMMAND_PREFIX}export [session ID] [srt|vtt|json]`.")
+        return
+    try:
+        session = await _session_directory(ctx, words[0] if words else None)
+        filename, text = await asyncio.to_thread(
+            export_text, session.directory, fmt, session_id=session.directory.name,
+        )
+        await asyncio.to_thread(
+            (session.directory / filename).write_text, text, encoding="utf-8",
+        )
+    except (OSError, ValueError) as error:
+        await ctx.send(f"Couldn't export this session: {error}")
+        return
+    if isinstance(ctx, TerminalContext):
+        await ctx.send(f"Exported **{filename}** to `{session.directory / filename}`.")
+    else:
+        await ctx.send(
+            file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename),
+            content=f"Exported {fmt.upper()} for `{session.directory.name}`.",
+        )
+
+
+@bot.command(usage="[session ID] [--model M] [--language L] [--speaker ID] [--from TIME] [--to TIME]")
+async def retranscribe(ctx: commands.Context, *, args: str = ""):
+    """Retranscribe archived speaker WAVs with another model, language, or range."""
+    try:
+        options = parse_retranscribe(args.split(), config.settings.whisper_model)
+    except ValueError as error:
+        await ctx.send(
+            f"Invalid retranscription options: {error}\n"
+            f"Usage: `{COMMAND_PREFIX}retranscribe [session ID] [--model M] [--language L] "
+            "[--speaker ID] [--from TIME] [--to TIME]`."
+        )
+        return
+    session_id = options.pop("session")
+    try:
+        session = await _session_directory(ctx, session_id)
+    except ValueError as error:
+        await ctx.send(str(error))
+        return
+    if not hasattr(session, "status") or await session_status(session) in ("active", "finalizing"):
+        await ctx.send("Stop the active recording before retranscribing it.")
+        return
+    try:
+        options["language"] = config.normalize_whisper_language(options["language"])
+    except ValueError as error:
+        await ctx.send(str(error))
+        return
+    if options["model"].endswith(".en") and options["language"] not in ("en", "auto"):
+        await ctx.send(f"`{options['model']}` is an English-only model and cannot transcribe `{options['language']}`.")
+        return
+    if options["model"].endswith(".en"):
+        options["language"] = "en"
+    try:
+        await asyncio.to_thread(prepare_model, options["model"])
+    except (ValueError, WhisperBackendError) as error:
+        await ctx.send(str(error))
+        return
+    await ctx.send(
+        f"Retranscribing `{session.directory.name}` with `{options['model']}` "
+        f"(language: `{options['language']}`). This runs locally and can take a while."
+    )
+    try:
+        result = await asyncio.to_thread(retranscribe_session, session, **options)
+    except (OSError, ValueError, WhisperBackendError) as error:
+        await ctx.send(f"Retranscription failed: {error}")
+        return
+    except Exception:
+        logger.exception("Retranscription failed for %s", session.directory.name)
+        await ctx.send("Retranscription failed. Check the bot log for details.")
+        return
+    if isinstance(ctx, TerminalContext):
+        await ctx.send(
+            f"Retranscribed {result.segments} segments into `{result.directory}` "
+            f"(model `{options['model']}`, language `{options['language']}`)."
+        )
+    else:
+        await ctx.send(
+            f"Retranscribed {result.segments} segments into `{RETRANSCRIPTIONS}/{result.tag}`."
+        )
+
+
 @bot.command(usage="n", ignore_extra=False)
 async def log(ctx: commands.Context, n: int):
     """Show the last n transcript lines. Zero or negative integers return no lines."""
     if n <= 0:
         await ctx.send("No lines requested.")
         return
-    # Only display transcripts in their own chat, an explicitly routed chat, or locally.
-    voice = voice_in_context(ctx) if isinstance(ctx, TerminalContext) else conversation_voice(ctx)
-    channel_id = getattr(getattr(voice, "channel", None), "id", None)
-    if channel_id is None:
-        channel_id = last_recorded_channel.get(ctx.channel.id, ctx.channel.id)
-    recording = voice.recording if voice else None
-    if recording is not None and recording.audio_only:
-        await ctx.send("This recording is audio only and has no transcript.")
-        return
-    path = recording.transcript_path if recording else None
-    text = await asyncio.to_thread(transcript_tail, channel_id, n, path)
+    recording = None
+    if isinstance(ctx, TerminalContext):
+        voice = voice_in_context(ctx)
+        recording = voice.recording if voice else None
+        if recording is not None:
+            path = recording.transcript_path
+        else:
+            # The terminal keeps its own history, so switching :use selection or
+            # leaving voice does not hide the recording that just finished.
+            directory = last_terminal_recording
+            path = directory / "transcript.txt" if directory is not None else None
+            if directory is not None and (directory / AUDIO_ONLY_MARKER).is_file():
+                await ctx.send("This recording is audio only and has no transcript.")
+                return
+        if path is None or not path.is_file():
+            await ctx.send("No terminal recording found yet.")
+            return
+        text = await asyncio.to_thread(transcript_tail, 0, n, path)
+    else:
+        # Only display transcripts in their own chat or an explicitly routed chat.
+        voice = conversation_voice(ctx)
+        channel_id = getattr(getattr(voice, "channel", None), "id", None)
+        if channel_id is None:
+            channel_id = last_recorded_channel.get(ctx.channel.id, ctx.channel.id)
+        recording = voice.recording if voice else None
+        if recording is not None and recording.audio_only:
+            await ctx.send("This recording is audio only and has no transcript.")
+            return
+        path = recording.transcript_path if recording else None
+        text = await asyncio.to_thread(transcript_tail, channel_id, n, path)
     if text is None:
         await ctx.send("No recording found for this channel.")
     elif not text:
@@ -1328,7 +1528,8 @@ async def log(ctx: commands.Context, n: int):
 @bot.command()
 async def stop(ctx: commands.Context):
     """Save the recording and transcript without leaving voice."""
-    async with voice_lock:
+    lock = voice_lifecycle_lock(voice=voice_in_context(ctx), guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         if voice in preparing_recording and not voice.recording:
             preparing_recording[voice] = False
@@ -1353,7 +1554,8 @@ async def stop(ctx: commands.Context):
 @bot.command()
 async def leave(ctx: commands.Context):
     """Disconnect the voice connection controlled from this conversation."""
-    async with voice_lock:
+    lock = voice_lifecycle_lock(voice=voice_in_context(ctx), guild=ctx.guild)
+    async with lock:
         voice = voice_in_context(ctx)
         if voice is None:
             response = "There is no active voice connection here."

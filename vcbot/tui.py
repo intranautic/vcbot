@@ -5,6 +5,7 @@ import logging
 import sys
 from dataclasses import replace
 
+import numpy as np
 from textual import events
 from textual.app import App, ComposeResult
 from textual.containers import VerticalScroll
@@ -41,7 +42,12 @@ class OutputLog(RichLog):
 
 class LiveConsole(App):
     TITLE = "vcbot · Live console"
-    BINDINGS = [("ctrl+q", "quit", "Quit")]
+    BINDINGS = [
+        ("ctrl+q", "quit", "Quit"),
+        ("f2", "toggle_pause", "Pause/Resume"),
+        ("f3", "skip_track", "Skip"),
+        ("f4", "clear_queue", "Clear queue"),
+    ]
     CSS = """
     #gateway, #context { height: auto; padding: 0 1; }
     #dashboard { height: auto; max-height: 45%; border: round $primary; padding: 0 1; }
@@ -95,10 +101,11 @@ class LiveConsole(App):
         with VerticalScroll(id="dashboard") as dashboard:
             dashboard.border_title = "Voice and recording"
             yield Static(id="voice", markup=False)
+            yield Static(id="levels", markup=False)
         output = OutputLog()
         output.border_title = "Command replies and live output"
         yield output
-        yield Input(placeholder="Type help, :ls, :use <channel>, or a bot command", id="command")
+        yield Input(placeholder="help, :ls, :use <channel>, F2 pause, F3 skip, F4 clear queue", id="command")
         yield Footer()
 
     async def on_mount(self):
@@ -112,23 +119,47 @@ class LiveConsole(App):
 
     async def on_input_submitted(self, event: Input.Submitted):
         line = event.value.strip()
+        if await self.submit_line(line):
+            event.input.clear()
+
+    async def submit_line(self, line):
         if self.closing or not line:
-            return
+            return False
         if line == ":quit":
             await self.action_quit()
-            return
+            return True
         name = line.split(maxsplit=1)[0].removeprefix(self.commands.prefix)
         if any(task is not None and not task.done() for task in (self.command_task, self.stop_task)):
             if name == "stop" and self.command_name == "record" and (self.stop_task is None or self.stop_task.done()):
                 self.stop_task = asyncio.create_task(self.run_command(line))
             else:
                 self.write_reply("A command is still running. Press Enter again when it finishes.")
-                return
+                return False
         else:
             self.command_name = name
             self.command_task = asyncio.create_task(self.run_command(line))
-        event.input.clear()
         self.write_reply(f"> {line}")
+        return True
+
+    async def action_toggle_pause(self):
+        await self.run_voice_control("pause", paused_line="resume")
+
+    async def action_skip_track(self):
+        await self.run_voice_control("skip")
+
+    async def action_clear_queue(self):
+        await self.run_voice_control("queue clear")
+
+    async def run_voice_control(self, line, *, paused_line=None):
+        from .main import voice_in_context
+
+        voice = voice_in_context(await self.commands.command_context())
+        if voice is None:
+            self.write_reply("No active voice session selected.")
+            return
+        if paused_line is not None and voice.is_paused():
+            line = paused_line
+        await self.submit_line(line)
 
     async def run_command(self, line):
         try:
@@ -156,11 +187,13 @@ class LiveConsole(App):
 
         if voice is None:
             lines = ["Select a voice session with :use." if connected > 1 else "No active voice session selected."]
+            level_lines = ["Levels: no active voice session"]
         else:
             destination = str(voice.channel)
             if voice.guild:
                 destination = f"{voice.guild.name} / {destination}"
             lines = [f"{destination} · {'Connected' if voice.is_connected() else 'Disconnected'}"]
+            level_lines = ["Levels: idle"]
             if voice in preparing_playback:
                 playback = "Preparing"
             elif voice.is_paused():
@@ -180,7 +213,29 @@ class LiveConsole(App):
                 lines.append(f"Speaker streams tracked: {len(voice.speakers)}")
                 health = recording.health(voice.speakers.values(), asyncio.get_running_loop().time())
                 lines.extend(line.replace("**", "").replace("`", "") for line in health)
+                try:
+                    packets_by_user = recording.level_snapshot(asyncio.get_running_loop().time())
+                except (AttributeError, TypeError):
+                    packets_by_user = {}
+                if isinstance(packets_by_user, dict) and packets_by_user:
+                    level_lines = ["Levels:"]
+                    for user_id, packets in sorted(packets_by_user.items()):
+                        try:
+                            pcm = b"".join(packet[1] for packet in packets)
+                            if len(pcm) < 2:
+                                continue
+                            samples = np.frombuffer(pcm, dtype="<i2")
+                            level = min(1.0, float(np.max(np.abs(samples))) / 32768)
+                        except (TypeError, ValueError):
+                            continue
+                        bar = "█" * max(1, round(level * 20)) if level else "·"
+                        try:
+                            name = recording._speaker_name(voice.channel, user_id)
+                        except (AttributeError, TypeError):
+                            name = "User"
+                        level_lines.append(f"{name} ({user_id}) {bar:<20} {level * 100:3.0f}%")
             else:
                 status = "Finishing" if voice.finishing and not voice.finishing.done() else "Off"
                 lines.append(f"Recording: {status}")
         self.query_one("#voice", Static).update(clean_output("\n".join(lines)))
+        self.query_one("#levels", Static).update(clean_output("\n".join(level_lines)))

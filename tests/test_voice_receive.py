@@ -1,8 +1,10 @@
 import struct
 import unittest
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
 from nacl.secret import Aead
 
 from vcbot import transcription
@@ -11,9 +13,10 @@ from vcbot import transcription
 class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.recording = SimpleNamespace(
-            rtp_received=0, rtp_decoded=0, rtp_errors=0, pause_seconds=1, chunk_bytes=100,
+            rtp_received=0, rtp_decoded=0, rtp_errors=0, rtp_lost=0, rtp_reordered=0,
+            rtp_duplicates=0, pause_seconds=1, chunk_bytes=100,
             excluded=set(), resumed_at={}, save_chunk=Mock(),
-            channel_id=17, started_at=9,
+            add_marker=Mock(), channel_id=17, started_at=9,
         )
         self.speaker = transcription.Speaker(user_id=42, decoder=Mock())
         self.speaker.decoder.decode.return_value = b"\x01\x02\x03\x04"
@@ -25,13 +28,19 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
             loop=Mock(), _flush=Mock(), _decode=Mock(),
             channel=SimpleNamespace(id=17),
         )
+        for name in (
+            "_accept_frame", "_decode_frame", "_release_contiguous", "_release_buffered",
+            "_release_jitter", "_reset_jitter", "_drain_jitter",
+        ):
+            setattr(self.voice, name, partial(getattr(transcription.TranscribingVoiceClient, name), self.voice))
+        self.voice._cancel_jitter_timer = transcription.TranscribingVoiceClient._cancel_jitter_timer
         self.voice.loop.time.return_value = 10
 
-    def make_packet(self, sequence):
+    def make_packet(self, sequence, payload=b"opus"):
         header = struct.pack(">BBHII", 0x80, 120, sequence, 960, 7)
         counter = sequence.to_bytes(4, "big")
         nonce = counter + transcription.RTP_NONCE_SUFFIX
-        ciphertext = Aead(self.voice.secret_key).encrypt(b"opus", header, nonce).ciphertext
+        ciphertext = Aead(self.voice.secret_key).encrypt(payload, header, nonce).ciphertext
         return header + ciphertext + counter
 
     def decode(self, packet):
@@ -86,8 +95,56 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.decode(self.make_packet(0))
         self.assertEqual(self.recording.rtp_received, 3)
         self.assertEqual(self.recording.rtp_decoded, 2)
+        self.assertEqual(self.recording.rtp_duplicates, 1)
         self.assertEqual(self.speaker.sequence, 0)
         self.assertEqual(self.speaker.pcm, b"\x01\x02\x03\x04" * 2)
+
+    async def test_ordinary_reordering_is_buffered_and_decoded_in_order(self):
+        order = []
+        self.speaker.decoder.decode.side_effect = lambda opus: (order.append(opus), b"\x01\x02\x03\x04")[1]
+        for sequence in (100, 102, 101):
+            self.decode(self.make_packet(sequence, str(sequence).encode()))
+        self.assertEqual(order, [b"100", b"101", b"102"])
+        self.assertEqual(self.recording.rtp_decoded, 3)
+        self.assertEqual(self.recording.rtp_reordered, 1)
+        self.assertEqual(self.speaker.sequence, 102)
+        self.assertFalse(self.speaker.jitter)
+
+    async def test_large_sequence_gap_is_reported_as_lost(self):
+        order = []
+        self.speaker.decoder.decode.side_effect = lambda opus: (order.append(opus), b"\x01\x02\x03\x04")[1]
+        for sequence in (100, 102, 103, 104, 105):
+            self.decode(self.make_packet(sequence, str(sequence).encode()))
+        self.assertEqual(order, [b"100", b"102", b"103", b"104", b"105"])
+        self.assertEqual(self.recording.rtp_decoded, 5)
+        self.assertEqual(self.recording.rtp_lost, 1)
+        self.assertFalse(self.speaker.jitter)
+
+    async def test_jitter_timer_releases_a_gap_without_waiting_for_more_packets(self):
+        order = []
+        self.speaker.decoder.decode.side_effect = lambda opus: (order.append(opus), b"\x01\x02\x03\x04")[1]
+        self.decode(self.make_packet(100, b"100"))
+        self.decode(self.make_packet(102, b"102"))
+        self.assertEqual(order, [b"100"])
+        self.voice._release_jitter(self.speaker)
+        self.assertEqual(order, [b"100", b"102"])
+        self.assertEqual(self.recording.rtp_lost, 1)
+        self.assertEqual(self.speaker.sequence, 102)
+
+    async def test_missing_opus_is_reported_before_recording_starts(self):
+        voice = SimpleNamespace(recording=None, channel=SimpleNamespace(id=17))
+        with patch.object(discord.opus, "Decoder", side_effect=discord.opus.OpusNotLoaded()):
+            with self.assertRaisesRegex(transcription.RecordingUnavailable, "libopus"):
+                transcription.TranscribingVoiceClient.start_recording(voice, "tiny")
+        self.assertIsNone(voice.recording)
+
+    async def test_runtime_opus_not_loaded_counts_as_a_decode_error(self):
+        self.speaker.decoder.decode.side_effect = discord.opus.OpusNotLoaded()
+        self.decode(self.make_packet(1))
+        self.assertEqual(self.recording.rtp_errors, 1)
+        self.assertEqual(self.recording.rtp_decoded, 0)
+        self.assertEqual(self.speaker.sequence, 1)
+
 
     async def test_authentication_failure_does_not_advance_sequence(self):
         packet = bytearray(self.make_packet(5))

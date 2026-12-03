@@ -137,3 +137,63 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("General · Connected", status)
                 self.assertIn("Playback: Playing", status)
                 self.assertIn("WAV writes: 12.0s saved", status)
+
+    async def test_status_renders_per_speaker_level_meters(self):
+        voice = Mock()
+        voice.channel = "General"
+        voice.guild = None
+        voice.is_connected.return_value = True
+        voice.is_playing.return_value = True
+        voice.is_paused.return_value = False
+        voice.finishing = None
+        voice.speakers = {7: object()}
+        recording = Mock()
+        recording.audio_only = False
+        recording.model_name = "base"
+        recording.language = "en"
+        recording.streams.device = "cpu"
+        recording.health.return_value = []
+        recording.level_snapshot.return_value = {7: [(0.0, b"\x00\x40")]}
+        recording._speaker_name.return_value = "Alice"
+        voice.recording = recording
+        bot = Mock(voice_clients=[voice], latency=0.01)
+        bot.is_ready.return_value = True
+        dashboard = LiveConsole(bot, ">")
+        ctx = SimpleNamespace(bot=bot, guild=None, channel=dashboard.commands.channel, author=bot.user)
+        with patch.object(dashboard.commands, "command_context", new=AsyncMock(return_value=ctx)):
+            async with dashboard.run_test():
+                await dashboard.refresh_status()
+                levels = str(dashboard.query_one("#levels", Static).content)
+                self.assertIn("Alice (7)", levels)
+                self.assertIn("50%", levels)
+                self.assertIn("█", levels)
+
+    async def test_queue_shortcuts_route_through_existing_commands(self):
+        voice = Mock()
+        voice.is_paused.return_value = False
+        voice.is_connected.return_value = True
+        voice.recording = None
+        voice.finishing = None
+        bot = Mock(voice_clients=[voice])
+        bot.is_ready.return_value = False
+        dashboard = LiveConsole(bot, ">")
+        ctx = SimpleNamespace(bot=bot, guild=None, channel=dashboard.commands.channel, author=bot.user)
+        with (
+            patch.object(dashboard.commands, "command_context", new=AsyncMock(return_value=ctx)),
+            patch("vcbot.main.voice_in_context", return_value=voice),
+            patch.object(dashboard.commands, "execute", new_callable=AsyncMock) as execute,
+        ):
+            async with dashboard.run_test():
+                await dashboard.action_toggle_pause()
+                await dashboard.command_task
+                execute.assert_awaited_with("pause")
+                voice.is_paused.return_value = True
+                await dashboard.action_toggle_pause()
+                await dashboard.command_task
+                execute.assert_awaited_with("resume")
+                await dashboard.action_skip_track()
+                await dashboard.command_task
+                execute.assert_awaited_with("skip")
+                await dashboard.action_clear_queue()
+                await dashboard.command_task
+                execute.assert_awaited_with("queue clear")
