@@ -126,6 +126,38 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(b"".join(archived), pcm)
         self.assertEqual(self.archive_entry(recording).status, "complete")
 
+    async def test_wav_writer_uses_a_large_buffered_file_and_closes_it(self):
+        recording = t.Recording(self.channel, None)
+        calls = []
+        original_open = Path.open
+
+        def tracking_open(path, *args, **kwargs):
+            calls.append((path.name, args, kwargs))
+            return original_open(path, *args, **kwargs)
+
+        with patch.object(Path, "open", tracking_open):
+            recording._write_audio(1, bytes(3840), True)
+            handle = recording.tracks[1].file
+            self.assertIsNotNone(handle)
+            recording._close_files()
+        self.assertTrue(any(
+            name == "1.wav" and args == ("wb",)
+            and kwargs.get("buffering") == t.WAV_WRITE_BUFFER_BYTES
+            for name, args, kwargs in calls
+        ))
+        self.assertTrue(handle.closed)
+
+    async def test_wav_writes_are_split_into_aligned_blocks(self):
+        recording = t.Recording(self.channel, None)
+        writer = Mock()
+        pcm = bytes(t.WAV_WRITE_BLOCK_BYTES + 12)
+        with patch.object(t.wave, "open", return_value=writer):
+            recording._write_audio(1, pcm, True)
+            recording._close_files()
+        sizes = [len(call.args[0]) for call in writer.writeframes.call_args_list]
+        self.assertEqual(sizes, [t.WAV_WRITE_BLOCK_BYTES, 12])
+        self.assertTrue(all(size % t.WAV_FRAME_BYTES == 0 for size in sizes))
+
     async def test_archive_distinguishes_active_finalizing_and_complete(self):
         release = asyncio.Event()
 

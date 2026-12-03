@@ -107,10 +107,12 @@ class ExportTests(unittest.TestCase):
     def test_retranscribe_failure_leaves_no_variant(self):
         write_wav(self.directory / "7.wav", 1.0)
         session = SimpleNamespace(directory=self.directory)
-        with patch("vcbot.transcription.get_stream_pool") as pool:
+        with patch("vcbot.transcription.get_stream_pool") as pool, \
+                patch("vcbot.exports.get_speech_timestamps", return_value=[{"start": 0, "end": 1}]):
             pool.return_value.run.side_effect = RuntimeError("model exploded")
             with self.assertRaises(RuntimeError):
                 retranscribe_session(session, model="base")
+        pool.return_value.evict.assert_called_once_with("base")
         variants = self.directory / "retranscriptions"
         self.assertFalse(variants.exists() and any(variants.iterdir()))
 
@@ -175,6 +177,37 @@ class ExportTests(unittest.TestCase):
         markers = read_markers(result.directory)
         self.assertEqual(markers[-1]["kind"], "retranscription")
         self.assertEqual(asr.original_language, "en")
+
+    def test_retranscribe_leases_per_block_and_evicts_the_model(self):
+        write_wav(self.directory / "3.wav", 1.0, channels=1)
+        write_speakers(self.directory, {3: "Ada"})
+        word = SimpleNamespace(start=0.0, end=0.4, word=" hello")
+        asr = SimpleNamespace(original_language="en", transcribe=lambda audio: [
+            SimpleNamespace(words=[word]),
+        ])
+        runs = []
+        evicted = []
+
+        class Pool:
+            def run(self, model, operation, *args):
+                runs.append(model)
+                return operation(asr, *args)
+
+            def evict(self, model):
+                evicted.append(model)
+
+        blocks = [
+            (0.0, np.ones(16000, dtype=np.float32)),
+            (30.0, np.ones(16000, dtype=np.float32)),
+        ]
+        with patch("vcbot.transcription.get_stream_pool", return_value=Pool()), \
+                patch("vcbot.exports.iter_capture_blocks", return_value=blocks), \
+                patch("vcbot.exports.get_speech_timestamps", return_value=[{"start": 0, "end": 1}]):
+            retranscribe_session(
+                SimpleNamespace(directory=self.directory), model="base", language="en", speaker=3,
+            )
+        self.assertEqual(runs, ["base", "base"])
+        self.assertEqual(evicted, ["base"])
 
     def test_retranscribe_rejects_unknown_speaker_and_empty_archive(self):
         session = SimpleNamespace(directory=self.directory)

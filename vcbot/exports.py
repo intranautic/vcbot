@@ -16,6 +16,8 @@ import numpy as np
 from faster_whisper.vad import get_speech_timestamps
 from scipy.signal import resample_poly
 
+from . import config
+
 SEGMENTS_FILE = "segments.jsonl"
 MARKERS_FILE = "markers.jsonl"
 SPEAKERS_FILE = "speakers.json"
@@ -469,23 +471,27 @@ def _result_words(result):
     return words
 
 
-def _transcribe_speakers(asr, directory, speakers, names, language, start, end):
+def _transcribe_block(asr, audio, language):
     previous_language = getattr(asr, "original_language", None)
     asr.original_language = None if language == "auto" else language
-    collected = {}
     try:
-        for speaker in speakers:
-            words = []
-            for offset, audio in iter_capture_blocks(directory, speaker, start, end):
-                if not np.any(audio) or not get_speech_timestamps(audio):
-                    continue
-                for begin, finish, text in _result_words(asr.transcribe(audio)):
-                    if begin is None or finish is None:
-                        continue
-                    words.append((offset + float(begin), offset + float(finish), text))
-            collected[speaker] = group_words(sorted(words, key=lambda word: word[0]))
+        return asr.transcribe(audio)
     finally:
         asr.original_language = previous_language
+
+
+def _transcribe_speakers(transcribe, directory, speakers, names, start, end):
+    collected = {}
+    for speaker in speakers:
+        words = []
+        for offset, audio in iter_capture_blocks(directory, speaker, start, end):
+            if not np.any(audio) or not get_speech_timestamps(audio):
+                continue
+            for begin, finish, text in _result_words(transcribe(audio)):
+                if begin is None or finish is None:
+                    continue
+                words.append((offset + float(begin), offset + float(finish), text))
+        collected[speaker] = group_words(sorted(words, key=lambda word: word[0]))
     return collected
 
 
@@ -550,9 +556,19 @@ def retranscribe_session(session, *, model, language="auto", speaker=None, start
             for marker in markers:
                 file.write(json.dumps(marker, ensure_ascii=False) + "\n")
 
-        collected = get_stream_pool().run(
-            model, _transcribe_speakers, directory, speakers, names, language, start, end,
-        )
+        pool = get_stream_pool()
+
+        def transcribe(audio):
+            return pool.run(model, _transcribe_block, audio, language)
+
+        try:
+            collected = _transcribe_speakers(
+                transcribe, directory, speakers, names, start, end,
+            )
+        finally:
+            evict = getattr(pool, "evict", None)
+            if evict is not None:
+                evict(model)
         segments = 0
         lines = []
         with (work / SEGMENTS_FILE).open("w", encoding="utf-8") as file:

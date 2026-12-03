@@ -43,3 +43,16 @@ class StreamPoolTests(unittest.TestCase):
             pool.run("turbo", id)
         budget.allows.assert_called_once_with(6 * whisper_backend.GIB)
         load.assert_not_called()
+
+    def test_evicts_an_idle_model_and_reloads_it_on_demand(self):
+        pool = transcription.StreamPool(2)
+        tiny, base, replacement = object(), object(), object()
+        with patch.object(transcription, "whisper_load", side_effect=[tiny, base, replacement]) as load:
+            self.assertEqual(pool.run("tiny", id), id(tiny))
+            self.assertEqual(pool.run("base", id), id(base))
+            self.assertEqual(pool.evict("tiny"), 1)
+            self.assertEqual(pool.run("tiny", id), id(replacement))
+            self.assertEqual(pool.evict("missing"), 0)
+        self.assertEqual([call.args for call in load.call_args_list], [
+            ("tiny", "cpu"), ("base", "cpu"), ("tiny", "cpu"),
+        ])

@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from queue import Full, Queue
 from time import perf_counter
+from typing import BinaryIO
 from weakref import WeakValueDictionary
 
 import davey
@@ -70,6 +71,12 @@ MIN_AUDIBLE_FRAMES = 3
 MAX_HOLD_BYTES = 30 * PCM_BYTES_PER_SECOND
 MAX_WAV_BACKLOG_BYTES = 32 * 1024 * 1024
 MAX_WAV_PART_BYTES = (1 << 32) - 64  # Leave room for RIFF headers; align to a stereo frame.
+# Batch archive writes through a buffered file so voice capture does not pay for
+# one syscall per decoded chunk. Blocks stay frame-aligned because WAV samples
+# are 16-bit stereo.
+WAV_WRITE_BUFFER_BYTES = 1 << 20
+WAV_WRITE_BLOCK_BYTES = 1 << 20
+WAV_FRAME_BYTES = 2 * 2
 LEVEL_WINDOW = 5.0
 
 
@@ -175,6 +182,7 @@ def _queue_transcript_echo(line):
 @dataclass(slots=True)
 class WavTrack:
     writer: wave.Wave_write | None = None
+    file: BinaryIO | None = None
     part: int = 1
     size: int = 0
     failed: bool = False
@@ -243,6 +251,25 @@ class StreamPool:
                 self._available.append((name, model))
                 del model
                 self._cond.notify_all()
+
+    def evict(self, name=None):
+        """Drop idle models, optionally only `name`, and return how many."""
+        dropped = 0
+        with self._cond:
+            kept = []
+            for key, model in self._available:
+                if name is not None and key != name:
+                    kept.append((key, model))
+                    continue
+                if self.budget:
+                    self._estimated_vram -= model_vram_bytes(key, self.device)
+                self._count -= 1
+                dropped += 1
+                del model
+            self._available = kept
+            if dropped:
+                self._cond.notify_all()
+        return dropped
 
 
 class UnknownWhisperModel(ValueError):
@@ -736,15 +763,27 @@ class Recording:
             remaining = memoryview(pcm)
             while remaining:
                 if track.size == MAX_WAV_PART_BYTES:
-                    track.writer.close()
-                    track.writer = None
+                    self._close_wav(track)
                     track.part += 1
                     track.size = 0
                 if track.writer is None:
                     suffix = "" if track.part == 1 else f".part{track.part:04d}"
-                    track.writer = wave.open(str(self.directory / f"{user_id}{suffix}.wav"), "wb")
-                    track.writer.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
-                size = min(len(remaining), MAX_WAV_PART_BYTES - track.size)
+                    path = self.directory / f"{user_id}{suffix}.wav"
+                    track.file = path.open("wb", buffering=WAV_WRITE_BUFFER_BYTES)
+                    try:
+                        track.writer = wave.open(track.file, "wb")
+                        track.writer.setparams((2, 2, 48000, 0, "NONE", "not compressed"))
+                    except BaseException:
+                        self._close_wav(track)
+                        raise
+                size = min(
+                    len(remaining),
+                    MAX_WAV_PART_BYTES - track.size,
+                    WAV_WRITE_BLOCK_BYTES,
+                )
+                aligned = size - size % WAV_FRAME_BYTES
+                if aligned:
+                    size = aligned
                 track.writer.writeframes(remaining[:size])
                 track.size += size
                 if wav_only:
@@ -756,6 +795,18 @@ class Recording:
                 self.audio_error = error
             return None
         return offset
+
+    @staticmethod
+    def _close_wav(track):
+        """Close the wave wrapper and the buffered handle it writes through."""
+        writer, track.writer = track.writer, None
+        file, track.file = track.file, None
+        try:
+            if writer is not None:
+                writer.close()
+        finally:
+            if file is not None:
+                file.close()
 
     def _write_line(self, line):
         try:
@@ -814,10 +865,8 @@ class Recording:
                 if self.transcript_error is None:
                     self.transcript_error = error
         for track in self.tracks.values():
-            if track.writer is None:
-                continue
             try:
-                track.writer.close()
+                self._close_wav(track)
             except (OSError, ValueError, wave.Error, struct.error) as error:
                 if self.audio_error is None:
                     self.audio_error = error
