@@ -567,7 +567,7 @@ def retranscribe_session(session, *, model, language="auto", speaker=None, start
             )
         finally:
             evict = getattr(pool, "evict", None)
-            if evict is not None:
+            if evict is not None and model != config.settings.whisper_model:
                 evict(model)
         segments = 0
         lines = []
