@@ -8,9 +8,11 @@ import sys
 from collections import defaultdict
 from importlib.metadata import PackageNotFoundError, files
 from pathlib import Path
+from time import perf_counter
 from types import SimpleNamespace
 
 import ctranslate2
+import numpy as np
 from faster_whisper import WhisperModel, available_models as faster_whisper_models
 from faster_whisper.vad import SpeechTimestampsMap, collect_chunks, get_speech_timestamps
 
@@ -45,6 +47,10 @@ ROCM_VRAM_GIB = {"tiny": 1, "base": 1, "small": 2, "medium": 5, "large": 10, "tu
 ROCM_DEVICE = "rocm:0"
 ROCM_BATCH_SIZE = 4
 TORCH_DEVICE = "cuda:0"  # PyTorch exposes AMD HIP devices through torch.cuda.
+DISTIL_CHECKPOINTS = {
+    name: f"distil-whisper/{name}"
+    for name in ("distil-small.en", "distil-medium.en", "distil-large-v2", "distil-large-v3", "distil-large-v3.5")
+}
 
 
 class WhisperBackendError(RuntimeError):
@@ -58,8 +64,7 @@ class WhisperMemoryError(WhisperBackendError):
 def available_models(device=None):
     names = faster_whisper_models()
     if (device or config.settings.whisper_backend) in ("rocm", ROCM_DEVICE):
-        # The ROCm path uses the official OpenAI checkpoints on Hugging Face.
-        return [name for name in names if not name.startswith("distil-")]
+        return [name for name in names if not name.startswith("distil-") or name in DISTIL_CHECKPOINTS]
     return names
 
 
@@ -415,13 +420,27 @@ class RocmWhisperASR(ASRBase):
 
         checkpoint = {"large-v1": "large", "large": "large-v3", "turbo": "large-v3-turbo"}.get(modelsize, modelsize)
         self.english_only = checkpoint.endswith(".en")
-        return pipeline(
+        asr = pipeline(
             "automatic-speech-recognition",
-            model=model_dir or f"openai/whisper-{checkpoint}",
+            model=model_dir or DISTIL_CHECKPOINTS.get(checkpoint, f"openai/whisper-{checkpoint}"),
             device=TORCH_DEVICE,
             dtype="float16",
             model_kwargs={"cache_dir": cache_dir},
         )
+        if checkpoint in DISTIL_CHECKPOINTS:
+            model_config = asr.model.config
+            generation = asr.model.generation_config
+            heads = getattr(generation, "alignment_heads", None)
+            if not heads or any(
+                not (0 <= layer < model_config.decoder_layers and 0 <= head < model_config.decoder_attention_heads)
+                for layer, head in heads
+            ):
+                # Older distilled configs omit the heads or reference teacher layers.
+                # Use the final student layer, as the distil-large-v3 configs do.
+                generation.alignment_heads = [
+                    [model_config.decoder_layers - 1, head] for head in range(model_config.decoder_attention_heads)
+                ]
+        return asr
 
     def transcribe(self, audio, init_prompt=""):
         return self.transcribe_batch([
@@ -533,6 +552,7 @@ class StreamingTranscriber:
     # The processor only needs the separator when flushing pending words.
     _unbound = SimpleNamespace(sep=FasterWhisperASR.sep)
     _max_samples = 30 * OnlineASRProcessor.SAMPLING_RATE
+    _vad_overlap = OnlineASRProcessor.SAMPLING_RATE // 5
 
     def __init__(self, language=None, vad=None):
         self.language = config.normalize_whisper_language(
@@ -540,18 +560,60 @@ class StreamingTranscriber:
         )
         self.vad = config.settings.whisper_vad if vad is None else vad
         self._online = OnlineASRProcessor(self._unbound)
+        self._input_samples = 0
+        self._vad_tail = None
+        self._vad_gap = False
 
-    def push(self, asr, audio):
+    def filter_audio(self, audio, *, vad):
+        """Gate newly arrived audio before leasing a model, keeping short boundary context."""
+        start = self._input_samples
+        self._input_samples += audio.size
+        tail = self._vad_tail
+        if not vad:
+            if self._vad_gap:
+                self._online.init(offset=start / self._online.SAMPLING_RATE)
+            self._vad_gap = False
+            self._vad_tail = None
+            return "", audio
+
+        # Use at most 200 ms from the preceding chunk as context. Include it in
+        # the model input only if it hasn't already been transcribed.
+        overlap = 0 if tail is None else min(tail.size, max(0, self._max_samples - audio.size))
+        candidate = np.concatenate((tail[-overlap:], audio)) if overlap else audio
+        self._vad_tail = audio[-self._vad_overlap:].copy()
+        speech = get_speech_timestamps(candidate) if np.any(audio) else ()
+        if not any(span["end"] > overlap for span in speech):
+            text = self._online.finish()[2]
+            self._online.init()
+            self._vad_gap = True
+            return text, None
+        if self._vad_gap:
+            self._online.init(offset=(start - overlap) / self._online.SAMPLING_RATE)
+            self._vad_gap = False
+            return "", candidate
+        return "", audio
+
+    def push(self, asr, audio, *, timings=None):
         prefix = self._append(audio)
         previous_language = getattr(asr, "original_language", None)
         asr.original_language = None if self.language == "auto" else self.language
         kargs = asr.transcribe_kargs
         had_vad = "vad_filter" in kargs
         previous_vad = kargs.get("vad_filter")
-        kargs["vad_filter"] = self.vad
+        kargs["vad_filter"] = False  # New audio was already gated outside the lease.
         self._online.asr = asr
         try:
-            return prefix + self._online.process_iter()[2]
+            request = self._online.prepare_iteration()
+            if request is None:
+                return prefix
+            retained, prompt = request
+            started = perf_counter()
+            result = asr.transcribe(retained, init_prompt=prompt)
+            inferred = perf_counter()
+            text = self._online.commit_iteration(result)[2]
+            if timings is not None:
+                timings.update(whisper=inferred - started, confirmation=perf_counter() - inferred)
+            return prefix + text
         finally:
             self._online.asr = self._unbound
             asr.original_language = previous_language
@@ -561,7 +623,7 @@ class StreamingTranscriber:
                 kargs.pop("vad_filter", None)
 
     @staticmethod
-    def push_batch(asr, inputs):
+    def push_batch(asr, inputs, *, timings=None):
         texts = ["" for _ in inputs]
         requests = []
         pending = []
@@ -575,10 +637,16 @@ class StreamingTranscriber:
                 request = online.prepare_iteration()
                 if request is not None:
                     language = None if stream.language == "auto" else stream.language
-                    requests.append((*request, language, stream.vad))
+                    requests.append((*request, language, False))
                     prepared.append((index, online))
-            for (index, online), result in zip(prepared, asr.transcribe_batch(requests), strict=True):
+            started = perf_counter()
+            results = asr.transcribe_batch(requests)
+            inference_time = perf_counter() - started
+            for (index, online), result in zip(prepared, results, strict=True):
+                started = perf_counter()
                 texts[index] += online.commit_iteration(result)[2]
+                if timings is not None:
+                    timings[index].update(whisper=inference_time, confirmation=perf_counter() - started)
         finally:
             for online in pending:
                 online.asr = StreamingTranscriber._unbound
@@ -586,11 +654,17 @@ class StreamingTranscriber:
 
     def _append(self, audio):
         # Bound the retained window even when the processor has no agreed segment.
-        prefix = self.finish() if self._online.buffered_samples + audio.size > self._max_samples else ""
+        prefix = ""
+        if self._online.buffered_samples + audio.size > self._max_samples:
+            prefix = self._online.finish()[2]
+            self._online.init(offset=self._online.buffer_time_offset)
         self._online.insert_audio_chunk(audio)
         return prefix
 
     def finish(self):
         text = self._online.finish()[2]
         self._online.init()
+        self._input_samples = 0
+        self._vad_tail = None
+        self._vad_gap = False
         return text
