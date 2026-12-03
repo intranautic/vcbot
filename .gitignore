@@ -12,3 +12,4 @@ __pycache__/
 .venv/
 .venv-rocm/
 .venv-rocm-system/
+.operator/
