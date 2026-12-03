@@ -78,6 +78,13 @@ WAV_WRITE_BUFFER_BYTES = 1 << 20
 WAV_WRITE_BLOCK_BYTES = 1 << 20
 WAV_FRAME_BYTES = 2 * 2
 LEVEL_WINDOW = 5.0
+LEVEL_PACKET_SECONDS = 0.02
+# Retain only a short PCM ring for VAD; the rolling peak is computed
+# incrementally so `>levels` does not hold five seconds of audio per speaker.
+LEVEL_RING_SECONDS = 1.0
+LEVEL_RING_PACKETS = round(LEVEL_RING_SECONDS / LEVEL_PACKET_SECONDS)
+LEVEL_BUCKET_SECONDS = 0.5
+LEVEL_BUCKET_COUNT = round(LEVEL_WINDOW / LEVEL_BUCKET_SECONDS) + 1
 
 
 def stream_limit(budget):
@@ -365,7 +372,16 @@ class Speaker:
     jitter_timer: asyncio.TimerHandle | None = None
     streaming: bool = False
     buffer_started: float | None = None
-    recent_audio: deque = field(default_factory=lambda: deque(maxlen=512))
+    recent_audio: deque = field(default_factory=lambda: deque(maxlen=LEVEL_RING_PACKETS))
+    level_buckets: deque = field(default_factory=lambda: deque(maxlen=LEVEL_BUCKET_COUNT))
+    level_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class LevelWindow:
+    peak: float
+    updated_at: float | None
+    packets: tuple[tuple[float, bytes], ...]
 
 
 class RecordingUnavailable(RuntimeError):
@@ -1186,19 +1202,53 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 # Persist audio already captured and end its streaming hypothesis.
                 self._drain_jitter(speaker)
                 self._flush(speaker, force=True)
-                speaker.recent_audio.clear()
+                self._clear_levels(speaker)
                 speaker.sequence = speaker.decoder = None
                 speaker.last_audio = 0
         recording.excluded.add(user_id)
         recording.add_marker("exclude", user_id=user_id)
 
+    @staticmethod
+    def _clear_levels(speaker):
+        speaker.recent_audio.clear()
+        speaker.level_buckets.clear()
+        speaker.level_at = None
+
+    @staticmethod
+    def _prune_levels(speaker, now):
+        while speaker.recent_audio and now - speaker.recent_audio[0][0] > LEVEL_RING_SECONDS:
+            speaker.recent_audio.popleft()
+        oldest = int((now - LEVEL_WINDOW) / LEVEL_BUCKET_SECONDS)
+        while speaker.level_buckets and speaker.level_buckets[0][0] < oldest:
+            speaker.level_buckets.popleft()
+
+    @staticmethod
+    def _record_level(speaker, now, pcm):
+        """Keep recent PCM for VAD and a rolling peak in half-second buckets."""
+        speaker.recent_audio.append((now, pcm))
+        speaker.level_at = now
+        samples = np.frombuffer(pcm, dtype="<i2")
+        peak = max(int(samples.max()), -int(samples.min())) / 32768 if samples.size else 0.0
+        bucket = int(now / LEVEL_BUCKET_SECONDS)
+        if speaker.level_buckets and speaker.level_buckets[-1][0] == bucket:
+            speaker.level_buckets[-1] = (bucket, max(speaker.level_buckets[-1][1], peak))
+        else:
+            speaker.level_buckets.append((bucket, peak))
+        TranscribingVoiceClient._prune_levels(speaker, now)
+
     def level_snapshot(self, now):
         levels = {}
         for speaker in self.speakers.values():
-            if speaker.user_id not in self.recording.excluded:
-                packets = levels.setdefault(speaker.user_id, [])
-                packets.extend((stamp, pcm) for stamp, pcm in speaker.recent_audio if now - stamp <= LEVEL_WINDOW)
-        return {user_id: sorted(packets, key=lambda packet: packet[0]) for user_id, packets in levels.items()}
+            if speaker.user_id in self.recording.excluded:
+                continue
+            TranscribingVoiceClient._prune_levels(speaker, now)
+            peak = max((value for _, value in speaker.level_buckets), default=0.0)
+            packets = tuple(
+                (stamp, pcm) for stamp, pcm in speaker.recent_audio
+                if now - stamp <= LEVEL_RING_SECONDS
+            )
+            levels[speaker.user_id] = LevelWindow(peak, speaker.level_at, packets)
+        return levels
 
     def _receive(self, packet):
         # The library reads UDP on a separate thread; confine speaker state to the loop.
@@ -1368,7 +1418,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
         self._drain_jitter(speaker)
         self._flush(speaker, force=True)
         speaker.decoder = None
-        speaker.recent_audio.clear()
+        self._clear_levels(speaker)
         speaker.sequence = None
         speaker.last_audio = 0
 
@@ -1378,7 +1428,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
         # cannot stall every later frame waiting for this sequence number.
         speaker.sequence = sequence
         if opus == b"\xf8\xff\xfe":
-            speaker.recent_audio.append((now, b""))
+            self._record_level(speaker, now, b"")
             return
         try:
             session = self._connection.dave_session
@@ -1401,9 +1451,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
         if now - speaker.last_audio >= recording.pause_seconds:
             self._flush(speaker, force=True)
         speaker.last_audio = now
-        speaker.recent_audio.append((now, pcm))
-        while now - speaker.recent_audio[0][0] > LEVEL_WINDOW:
-            speaker.recent_audio.popleft()
+        self._record_level(speaker, now, pcm)
         if not speaker.pcm:
             speaker.buffer_started = now
         speaker.pcm.extend(pcm)
@@ -1427,8 +1475,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 else:
                     self._keepalive_counter += 1
             for speaker in self.speakers.values():
-                while speaker.recent_audio and now - speaker.recent_audio[0][0] > LEVEL_WINDOW:
-                    speaker.recent_audio.popleft()
+                self._prune_levels(speaker, now)
                 if not (speaker.pcm or speaker.streaming):
                     continue
                 idle = now - speaker.last_audio
@@ -1475,7 +1522,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                     self._flush(speaker, force=True)
                     speaker.sequence = None
                     speaker.decoder = None
-                    speaker.recent_audio.clear()
+                    self._clear_levels(speaker)
             finally:
                 self.recording = None
                 self._rtp_cipher = self._rtp_key = None

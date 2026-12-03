@@ -86,10 +86,10 @@
 - [x] **P0:** Stop gating the next Whisper dispatch on transcript file I/O; let the single FIFO writer drain while inference proceeds.
 - [x] **P0:** Release the Whisper lease between retranscription blocks and evict a one-off model after the run so live recording is not starved.
 - [ ] **P1:** Push Whisper in proportion to the retained buffer (for example 2, 4, 8 s, then the pause flush) instead of a fixed 2 s cadence; expose `--whisper-buffer-seconds` and `--whisper-push-ratio`.
-- [ ] **P1:** Track level peaks incrementally instead of retaining 5 s of PCM per speaker; keep only a short PCM ring for `>levels` VAD.
+- [x] **P1:** Track level peaks incrementally instead of retaining 5 s of PCM per speaker; keep only a short PCM ring for `>levels` VAD.
 - [ ] **P1:** Avoid copying PCM for the archive when the chunk is not queued; transfer ownership to the writer and snapshot only when inference also needs the buffer.
-- [ ] **P1:** Cache completion data: favorites with mtime checks, command names once per bot, and prefetched nested directory entries; avoid a disk read per keystroke.
-- [ ] **P1:** Bound or weakly reference `_voice_locks` so long-running processes do not retain every guild and channel key.
+- [x] **P1:** Cache completion data: favorites with mtime checks, command names once per bot, and prefetched nested directory entries; avoid a disk read per keystroke.
+- [x] **P1:** Bound or weakly reference `_voice_locks` so long-running processes do not retain every guild and channel key.
 - [ ] **P1:** Pre-warm the configured model after connect and evict idle models after a configurable timeout; expose `--preload-model` and `--whisper-idle-seconds`.
 - [ ] **P1:** Drop unused `librosa` and `soundfile` dependencies (about 225 MB of site-packages); keep `scipy` unless install size matters more than the anti-alias filter.
 - [ ] **P2:** Prototype one CUDA model instance with `num_workers` instead of N full copies; gate on measured VRAM and throughput.

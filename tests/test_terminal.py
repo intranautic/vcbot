@@ -1,5 +1,6 @@
 import asyncio
 import io
+import os
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -14,7 +15,7 @@ from prompt_toolkit.document import Document
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
-from vcbot import main as app, terminal
+from vcbot import destinations, main as app, terminal
 from vcbot.archive import AUDIO_ONLY_MARKER, write_status
 from vcbot.navigation import Entry
 
@@ -340,6 +341,54 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("@home", complete("join @h"))
             self.assertIn("home", complete("favorite remove h"))
             self.assertNotIn("@home", complete("favorite remove h"))
+
+    async def test_completion_caches_command_names_and_prefetches_nested_paths(self):
+        first = self.console.completion_commands()
+        self.assertIs(first, self.console.completion_commands())
+
+        root = [
+            Entry("guilds", "guilds"), Entry("dms", "dms"),
+        ]
+        guilds = [Entry("Test", "guild", 10)]
+        guild = [Entry("Text", "category", 11)]
+        category = [Entry("Lobby", "channel", 12, SimpleNamespace())]
+        mapping = {
+            (): root,
+            (root[0],): guilds,
+            (root[0], guilds[0]): guild,
+            (root[0], guilds[0], guild[0]): category,
+        }
+
+        async def entries(directory, refresh=False):
+            return mapping[directory]
+
+        with patch.object(self.console.tree, "entries", new=entries):
+            await self.console.prefetch_nested((), depth=4)
+
+        def complete(text):
+            completer = terminal.ConsoleCompleter(self.console)
+            return {completion.text for completion in completer.get_completions(
+                Document(text, len(text)), None
+            )}
+
+        self.assertIn("guilds/Test/", complete(":cd guilds/"))
+        self.assertIn("guilds/Test/Text/", complete(":cd guilds/Test/"))
+        self.assertIn("guilds/Test/Text/Lobby", complete("join guilds/Test/Text/Lo"))
+
+    async def test_completion_favorites_reuse_an_mtime_checked_cache(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(app.config, "settings", replace(app.config.settings, recordings_dir=root)))
+        path = root / ".voice-favorites-1.json"
+        path.write_text('{"home": [1, 2]}', encoding="utf-8")
+        self.addCleanup(destinations._favorites_cache.pop, path, None)
+        with patch.object(destinations.json, "loads", wraps=destinations.json.loads) as loads:
+            self.assertEqual(destinations.read_favorites(1), {"home": [1, 2]})
+            self.assertEqual(destinations.read_favorites(1), {"home": [1, 2]})
+            self.assertEqual(loads.call_count, 1)
+            path.write_text('{"away": [3, 4]}', encoding="utf-8")
+            os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 1_000_000))
+            self.assertEqual(destinations.read_favorites(1), {"away": [3, 4]})
+            self.assertEqual(loads.call_count, 2)
 
     async def test_prompt_accepts_input_and_exits(self):
         with create_pipe_input() as pipe:

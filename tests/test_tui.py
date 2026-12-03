@@ -10,6 +10,7 @@ from textual.widgets import Input, Static
 
 from vcbot import main
 from vcbot.terminal import run_terminal
+from vcbot.transcription import LevelWindow
 from vcbot.tui import LiveConsole, OutputLog
 
 
@@ -149,7 +150,7 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
         voice.is_paused.return_value = False
         voice.finishing = None
         voice.speakers = {7: object()}
-        voice.level_snapshot.return_value = {7: [(0.0, b"\x00\x40")]}
+        voice.level_snapshot.side_effect = lambda now: {7: LevelWindow(0.5, now, ())}
         recording = Mock()
         recording.audio_only = False
         recording.model_name = "base"
@@ -169,7 +170,7 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Alice (7)", levels)
                 self.assertIn("50%", levels)
                 self.assertIn("█", levels)
-                voice.level_snapshot.return_value = {7: [(0.0, b"\x00\x80")]}
+                voice.level_snapshot.side_effect = lambda now: {7: LevelWindow(1.0, now, ())}
                 await dashboard.refresh_status()
                 levels = str(dashboard.query_one("#levels", Static).content)
                 self.assertIn("100%", levels)

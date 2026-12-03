@@ -34,6 +34,8 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
             "_report_gap",
         ):
             setattr(self.voice, name, partial(getattr(transcription.TranscribingVoiceClient, name), self.voice))
+        for name in ("_record_level", "_prune_levels", "_clear_levels"):
+            setattr(self.voice, name, getattr(transcription.TranscribingVoiceClient, name))
         self.voice._cancel_jitter_timer = transcription.TranscribingVoiceClient._cancel_jitter_timer
         self.voice.loop.time.return_value = 10
 
@@ -252,11 +254,26 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         self.speaker.recent_audio.extend(((3, b"\x00\x80" * 2), (9, b"\x00\x00" * 2)))
         self.voice.speakers[8] = transcription.Speaker(user_id=43)
         snapshot = transcription.TranscribingVoiceClient.level_snapshot(self.voice, 10)
-        self.assertEqual(snapshot, {42: [(9, b"\x00\x00" * 2)], 43: []})
-        peak, speech = transcription.input_level([snapshot[42][0][1]], False)
+        self.assertEqual(set(snapshot), {42, 43})
+        self.assertEqual(snapshot[42].packets, ((9, b"\x00\x00" * 2),))
+        self.assertEqual(snapshot[42].peak, 0)
+        self.assertEqual(snapshot[43].packets, ())
+        peak, speech = transcription.input_level([snapshot[42].packets[0][1]], False)
         self.assertEqual(peak, 0)
         self.assertFalse(speech)
         self.assertEqual(transcription.input_level([b"\x00\x80" * 2], False), (1, False))
+
+    async def test_rolling_peak_outlives_the_short_vad_ring(self):
+        client = transcription.TranscribingVoiceClient
+        for index in range(60):
+            client._record_level(self.speaker, index * transcription.LEVEL_PACKET_SECONDS, b"\x00\x40" * 2)
+        snapshot = client.level_snapshot(self.voice, 1.2)
+        self.assertEqual(len(snapshot[42].packets), transcription.LEVEL_RING_PACKETS)
+        self.assertAlmostEqual(snapshot[42].peak, 0.5)
+        self.assertEqual(snapshot[42].updated_at, 59 * transcription.LEVEL_PACKET_SECONDS)
+        stale = client.level_snapshot(self.voice, 7.0)
+        self.assertEqual(stale[42].peak, 0)
+        self.assertEqual(stale[42].packets, ())
 
     async def test_speaking_disconnect_flushes_all_streams_owned_by_user(self):
         self.voice.speakers[8] = transcription.Speaker(user_id=42)

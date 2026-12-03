@@ -13,7 +13,7 @@ from textual.theme import BUILTIN_THEMES
 from textual.widgets import Footer, Input, RichLog, Static
 
 from .terminal import NO_CHANNEL, Terminal, clean_output
-from .transcription import input_level
+from .transcription import LEVEL_WINDOW
 
 
 class TerminalLogHandler(logging.Handler):
@@ -226,18 +226,18 @@ class LiveConsole(App):
                 health = recording.health(voice.speakers.values(), asyncio.get_running_loop().time())
                 lines.extend(line.replace("**", "").replace("`", "") for line in health)
                 try:
-                    packets_by_user = voice.level_snapshot(asyncio.get_running_loop().time())
+                    now = asyncio.get_running_loop().time()
+                    levels_by_user = voice.level_snapshot(now)
                 except (AttributeError, TypeError):
-                    packets_by_user = {}
-                if isinstance(packets_by_user, dict) and packets_by_user:
+                    levels_by_user = {}
+                if isinstance(levels_by_user, dict) and levels_by_user:
                     level_lines = ["Levels:"]
-                    for user_id, packets in sorted(packets_by_user.items()):
+                    for user_id, window in sorted(levels_by_user.items()):
                         try:
-                            pcm = b"".join(packet[1] for packet in packets)
-                            if len(pcm) < 2:
+                            if window.updated_at is None or now - window.updated_at > LEVEL_WINDOW:
                                 continue
-                            level = input_level([pcm], None)[0]
-                        except (TypeError, ValueError):
+                            level = window.peak
+                        except (AttributeError, TypeError):
                             continue
                         bar = "█" * max(1, round(level * 20)) if level else "·"
                         try:

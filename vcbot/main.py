@@ -116,7 +116,9 @@ remote_voice_clients = WeakValueDictionary()
 vad_default = config.settings.whisper_vad
 # One lifecycle lock per voice connection. A stalled Discord connect in one
 # guild must not block pause/skip/leave on another guild or a private call.
-_voice_locks = {}
+# Weak values let connections and test event loops disappear without retaining
+# a lock for every guild ever seen.
+_voice_locks = WeakValueDictionary()
 
 
 def voice_lifecycle_lock(*, voice=None, guild=None, channel=None):
@@ -129,10 +131,12 @@ def voice_lifecycle_lock(*, voice=None, guild=None, channel=None):
         target_guild = guild
     key = ("guild", target_guild.id) if target_guild is not None else ("private",)
     loop = asyncio.get_running_loop()
-    entry = _voice_locks.get(key)
-    if entry is None or entry[0] is not loop:
-        entry = _voice_locks[key] = (loop, asyncio.Lock())
-    return entry[1]
+    cache_key = (key, id(loop))
+    lock = _voice_locks.get(cache_key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _voice_locks[cache_key] = lock
+    return lock
 
 
 @dataclass(slots=True)
@@ -1124,11 +1128,14 @@ def _call_members(ctx, voice):
     return channel.members
 
 
-def _measure_levels(snapshot, vad):
-    return {
-        user_id: (packets[-1][0], *input_level([pcm for _, pcm in packets], vad))
-        for user_id, packets in snapshot.items() if packets
-    }
+def _measure_levels(snapshot, vad, now):
+    readings = {}
+    for user_id, window in snapshot.items():
+        if window.updated_at is None or now - window.updated_at > LEVEL_WINDOW:
+            continue
+        speech = input_level([pcm for _, pcm in window.packets], vad)[1] if window.packets else False
+        readings[user_id] = (window.updated_at, window.peak, speech)
+    return readings
 
 
 @bot.command()
@@ -1143,7 +1150,7 @@ async def levels(ctx: commands.Context):
     snapshot = voice.level_snapshot(now)
     member_names = {member.id: member.display_name for member in _call_members(ctx, voice)}
     vad = recording.vad
-    readings = await asyncio.to_thread(_measure_levels, snapshot, vad)
+    readings = await asyncio.to_thread(_measure_levels, snapshot, vad, now)
     if recording is not voice.recording:
         await ctx.send("The recording ended while measuring levels.")
         return

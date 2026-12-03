@@ -106,26 +106,34 @@ class Terminal:
         self.tree = VoiceTree(bot)
         self.reply = reply
         self._dir_cache = {}
+        self._command_names = None
+        self._prefetched = set()
+        self._prefetch_tasks = {}
 
     async def run(self):
         await self.bot.wait_until_ready()
         session = PromptSession(completer=ConsoleCompleter(self), complete_while_typing=True)
         try:
-            self.cache_directory(self.tree.cwd, await self.tree.entries(self.tree.cwd))
+            entries = await self.tree.entries(self.tree.cwd)
         except (ValueError, discord.HTTPException):
-            pass
+            entries = []
+        self.cache_directory(self.tree.cwd, entries)
+        self.schedule_prefetch(self.tree.cwd, entries)
         self.reply(
             "Browse with :ls, :cd <directory>, and :pwd. Join a listed channel with join <name or ID>.\n"
             "Other local commands: help, :use <channel ID or link>, :use clear, :where, :quit."
         )
-        while True:
-            try:
-                with patch_stdout():
-                    line = await session.prompt_async(f"vcbot:{_terminal_label(self.tree.path)}> ")
-            except (EOFError, KeyboardInterrupt):
-                return
-            if not await self.execute(line):
-                return
+        try:
+            while True:
+                try:
+                    with patch_stdout():
+                        line = await session.prompt_async(f"vcbot:{_terminal_label(self.tree.path)}> ")
+                except (EOFError, KeyboardInterrupt):
+                    return
+                if not await self.execute(line):
+                    return
+        finally:
+            await self._cancel_prefetch()
 
     async def execute(self, line):
         """Run one input line. Return False when the console should exit."""
@@ -160,10 +168,12 @@ class Terminal:
                     except (ValueError, discord.HTTPException):
                         entries = []
                     self.cache_directory(directory, entries)
+                    self.schedule_prefetch(directory, entries)
                 self.reply(_terminal_label(self.tree.path))
                 return
             entries = await self.tree.entries(directory, refresh=True)
             self.cache_directory(directory, entries)
+            self.schedule_prefetch(directory, entries)
         except ValueError as error:
             self.reply(str(error))
             return
@@ -193,10 +203,63 @@ class Terminal:
         self._dir_cache[key] = sorted(set(tokens), key=str.casefold)
         return tokens
 
+    @staticmethod
+    def _prefetch_key(directory):
+        return posixpath.normpath(VoiceTree.format_path(directory))
+
+    async def prefetch_nested(self, directory, *, depth):
+        """Cache one directory and its subdirectories for path completion."""
+        if depth <= 0:
+            return
+        key = self._prefetch_key(directory)
+        if key in self._prefetched:
+            return
+        self._prefetched.add(key)
+        try:
+            entries = await self.tree.entries(directory)
+        except (ValueError, discord.HTTPException):
+            self._prefetched.discard(key)
+            return
+        self.cache_directory(directory, entries)
+        if depth <= 1:
+            return
+        children = [
+            (*directory, entry) for entry in entries
+            if entry.channel is None and not (entry.kind == "dms" and self.tree.private_channels is None)
+        ]
+        await asyncio.gather(
+            *(self.prefetch_nested(child, depth=depth - 1) for child in children),
+            return_exceptions=True,
+        )
+
+    def schedule_prefetch(self, directory, entries, *, depth=3):
+        """Warm nested completion data without delaying the prompt."""
+        for entry in entries:
+            if entry.channel is not None:
+                continue
+            if entry.kind == "dms" and self.tree.private_channels is None:
+                continue
+            child = (*directory, entry)
+            key = self._prefetch_key(child)
+            if key in self._prefetched or key in self._prefetch_tasks:
+                continue
+            task = asyncio.create_task(self.prefetch_nested(child, depth=depth))
+            self._prefetch_tasks[key] = task
+            task.add_done_callback(lambda _, key=key: self._prefetch_tasks.pop(key, None))
+
+    async def _cancel_prefetch(self):
+        tasks = list(self._prefetch_tasks.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._prefetch_tasks.clear()
+
     def completion_commands(self):
-        names = {":cd", ":ls", ":pwd", ":quit", ":use", ":where"}
-        names.update(self.bot.all_commands)
-        return sorted(names)
+        if self._command_names is None:
+            names = {":cd", ":ls", ":pwd", ":quit", ":use", ":where"}
+            names.update(self.bot.all_commands)
+            self._command_names = sorted(names)
+        return self._command_names
 
     def completion_favorites(self, *, at=True):
         user = self.bot.user

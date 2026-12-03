@@ -34,20 +34,40 @@ def _favorite_path(account_id):
     return config.settings.recordings_dir / f".voice-favorites-{account_id}.json"
 
 
+# Completion asks for favorites on every keystroke. Reuse the parsed file until
+# its mtime changes, and key the cache by path so separate accounts and
+# recordings directories cannot share stale entries.
+_favorites_cache = {}
+
+
 def read_favorites(account_id):
+    path = _favorite_path(account_id)
     try:
-        favorites = json.loads(_favorite_path(account_id).read_text(encoding="utf-8"))
+        modified = path.stat().st_mtime_ns
+    except FileNotFoundError:
+        _favorites_cache.pop(path, None)
+        return {}
+    except OSError as error:
+        raise ValueError("Couldn't read your saved voice favorites.") from error
+    cached = _favorites_cache.get(path)
+    if cached is not None and cached[0] == modified:
+        return dict(cached[1])
+    try:
+        favorites = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(favorites, dict) or any(
             favorite_name(alias) != alias or not isinstance(destination, list)
             or len(destination) != 2 or any(type(value) is not int or value <= 0 for value in destination)
             for alias, destination in favorites.items()
         ):
             raise ValueError("invalid favorites")
-        return favorites
     except FileNotFoundError:
+        _favorites_cache.pop(path, None)
         return {}
     except (OSError, ValueError) as error:
+        _favorites_cache.pop(path, None)
         raise ValueError("Couldn't read your saved voice favorites.") from error
+    _favorites_cache[path] = (modified, dict(favorites))
+    return favorites
 
 
 def write_favorites(account_id, favorites):
@@ -60,6 +80,7 @@ def write_favorites(account_id, favorites):
             json.dump(favorites, file, sort_keys=True)
         os.replace(temporary, path)
         temporary = None
+        _favorites_cache.pop(path, None)
     except OSError as error:
         raise ValueError("Couldn't save your voice favorites.") from error
     finally:

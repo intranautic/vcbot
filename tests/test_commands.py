@@ -1,6 +1,8 @@
 import asyncio
+import gc
 import json
 import unittest
+import weakref
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -11,6 +13,7 @@ import discord
 from discord.ext import commands
 
 from vcbot import config, main as app
+from vcbot.transcription import LevelWindow
 
 
 class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
@@ -236,7 +239,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.voice.channel.members = users
         self.voice.recording = SimpleNamespace(vad=False, excluded={3})
         now = asyncio.get_running_loop().time()
-        self.voice.level_snapshot.return_value = {1: [(now, bytes(4))]}
+        self.voice.level_snapshot.return_value = {1: LevelWindow(0.0, now, ((now, bytes(4)),))}
         await self.invoke_command("levels")
         message = self.ctx.send.await_args.args[0]
         self.assertIn("peak silence", message)
@@ -459,6 +462,20 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         await self.invoke_command("record", model="--audio-only")
         self.assertIn("Opus decoding is unavailable", self.ctx.send.await_args.args[0])
         self.assertFalse(app.preparing_recording)
+
+    async def test_voice_lifecycle_locks_are_reused_and_released(self):
+        guild = SimpleNamespace(id=7)
+        with patch.object(app, "_voice_locks", WeakValueDictionary()):
+            first = app.voice_lifecycle_lock(guild=guild)
+            second = app.voice_lifecycle_lock(guild=guild)
+            self.assertIs(first, second)
+            self.assertEqual(len(app._voice_locks), 1)
+            entry = next(iter(app._voice_locks.values()))
+            reference = weakref.ref(entry)
+            del first, second, entry
+            gc.collect()
+            self.assertIsNone(reference())
+            self.assertEqual(len(app._voice_locks), 0)
 
     async def test_stalled_disconnect_does_not_block_another_guild(self):
         started = asyncio.Event()
