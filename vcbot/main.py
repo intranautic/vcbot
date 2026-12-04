@@ -1597,12 +1597,17 @@ async def retranscribe(ctx: commands.Context, *, args: str = ""):
 
 
 def conversation_recording(ctx):
-    # Only display transcripts in their own chat or an explicitly routed chat.
+    voice = voice_in_context(ctx)
+    recording = voice.recording if voice is not None else None
+    if recording is not None:
+        return recording.channel_id, recording
+    # The shared voice fallback is for a live recording. Archive history still
+    # follows the conversation's route, even if another call is connected.
     voice = conversation_voice(ctx)
     channel_id = getattr(getattr(voice, "channel", None), "id", None)
     if channel_id is None:
         channel_id = last_recorded_channel.get(ctx.channel.id, ctx.channel.id)
-    return channel_id, voice.recording if voice else None
+    return channel_id, None
 
 
 @bot.command(usage="n", ignore_extra=False)

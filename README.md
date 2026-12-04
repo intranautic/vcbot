@@ -173,9 +173,11 @@ has no voice route and exactly one call is connected, commands such as `record`,
 `stop`, and `leave` use that call, regardless of where you joined. If several
 calls are connected, use the destination or the conversation that joined the call.
 Voice lifecycle work is serialized per guild or private call, so a slow connect
-or disconnect in one server does not block another call. Discord `>log` replies
-stay scoped to the conversation's own voice route, while terminal `>log` keeps
-the last recording from that terminal even after `:use` changes or leaving voice.
+or disconnect in one server does not block another call. Discord `>log` and
+`>rolling` share this routing for live recordings, including recordings started
+in the terminal. Archived transcripts in Discord follow the conversation's
+voice route. Terminal `>log` keeps the last terminal recording even after `:use`
+changes or leaving voice.
 
 WAV tracks start as `<speaker_id>.wav` and continue as
 `<speaker_id>.part0002.wav`, and so on, before reaching the WAV format limit.

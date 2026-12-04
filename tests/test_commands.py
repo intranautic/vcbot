@@ -389,7 +389,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_audio_only_record_bypasses_whisper_and_reports_wav_output(self):
         self.ctx.bot.voice_client = self.voice
-        session = SimpleNamespace(directory=Path("audio-session"), audio_only=True, wav_dropped_bytes=0)
+        session = SimpleNamespace(directory=Path("audio-session"), channel_id=10, audio_only=True, wav_dropped_bytes=0)
         self.voice.start_recording.return_value = session
         with patch.object(app, "prepare_model") as prepare:
             await self.invoke_command("record", model="--audio-only --vad")

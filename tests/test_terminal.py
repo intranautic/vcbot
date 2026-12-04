@@ -228,11 +228,17 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.last_terminal_recording, voice.start_recording.return_value.directory)
         self.assertIn("Recording audio and transcribing a DM call", self.output.getvalue())
 
-    async def test_terminal_join_can_be_recorded_from_discord_without_routing_transcript(self):
-        guild = Mock(id=2, voice_client=None)
+    async def test_discord_log_reads_the_live_recording_started_from_terminal(self):
+        guild = Mock(id=2, voice_client=None, me=self.bot.user)
         channel = Mock(spec=discord.VoiceChannel, id=3, guild=guild, jump_url="https://discord.com/channels/2/3")
         voice = Mock(guild=guild, channel=channel, recording=None, finishing=None)
         guild.get_channel.return_value = channel
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(app.config, "settings", replace(app.config.settings, recordings_dir=root)))
+        directory = root / "20261202T120000Z-3-test"
+        directory.mkdir()
+        path = directory / "transcript.txt"
+        path.write_text("first line\nlast line\n", encoding="utf-8")
 
         async def connect(**kwargs):
             guild.voice_client = voice
@@ -240,17 +246,37 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(self.bot._connection._remove_voice_client, guild.id)
             return voice
 
+        def start_recording(*args, **kwargs):
+            voice.recording = SimpleNamespace(
+                directory=directory, channel_id=channel.id, transcript_path=path, audio_only=False,
+                transcript_changed=asyncio.Event(), transcript_finished=False,
+            )
+            return voice.recording
+
         channel.connect = AsyncMock(side_effect=connect)
+        voice.start_recording.side_effect = start_recording
         dm = Mock(spec=discord.DMChannel, id=44, guild=None)
         with patch.object(self.bot, "get_guild", return_value=guild):
             await self.console.execute("join https://discord.com/channels/2/3")
         with patch.object(app, "prepare_model", return_value="cpu"):
-            reply = await self.invoke_discord(dm, ">record base")
+            await self.console.execute(">record base")
         voice.start_recording.assert_called_once_with("base", language="en", vad=app.vad_default)
-        self.assertIn(channel.jump_url, reply.await_args.args[0])
-        with patch.object(app, "transcript_tail", return_value=None) as tail:
-            await self.invoke_discord(dm, ">log 10")
-        tail.assert_called_once_with(dm.id, 10, None)
+        reply = await self.invoke_discord(dm, ">log 1")
+        self.assertEqual(reply.await_args.args[0], "Transcript:\nlast line")
+        reply = await self.invoke_discord(dm, ">rolling 1")
+        self.assertEqual(reply.await_args.args[0], "Rolling transcript:\nlast line")
+
+        other_guild_id = 5
+        self.bot._connection._add_voice_client(other_guild_id, Mock())
+        try:
+            reply = await self.invoke_discord(dm, ">log 1")
+        finally:
+            self.bot._connection._remove_voice_client(other_guild_id)
+        self.assertEqual(reply.await_args.args[0], "No recording found for this channel.")
+
+        voice.recording = None
+        reply = await self.invoke_discord(dm, ">log 1")
+        self.assertEqual(reply.await_args.args[0], "No recording found for this channel.")
 
     async def test_recording_controls_run_locally_without_a_selected_chat(self):
         guild = Mock()
