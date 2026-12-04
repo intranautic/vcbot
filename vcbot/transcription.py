@@ -499,6 +499,8 @@ class Recording:
         self.inflight_chunks = {}
         self.queued_bytes = 0
         self.work_ready = asyncio.Event()
+        self.transcript_changed = asyncio.Event()
+        self.transcript_finished = False
         self.closing = False
         self._finish_task = None
         self.speaker_streams = {}
@@ -930,6 +932,14 @@ class Recording:
             if self.transcript_error is None:
                 self.transcript_error = error
             log.error("Transcript write failed", exc_info=error)
+        else:
+            self._notify_transcript_changed()
+
+    def _notify_transcript_changed(self):
+        # Wake every reader. Readers take the next event before reading the file
+        # so a write during a read or message edit cannot be missed.
+        self.transcript_changed.set()
+        self.transcript_changed = asyncio.Event()
 
     def _close_files(self):
         for record_log in (self.segments_log, self.markers_log, self.timeline_log):
@@ -1175,6 +1185,8 @@ class Recording:
             except OSError:
                 log.exception("Could not save recording status in %s", self.directory)
             finally:
+                self.transcript_finished = True
+                self._notify_transcript_changed()
                 _open_recordings.pop(self.directory, None)
 
 

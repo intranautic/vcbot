@@ -91,7 +91,7 @@
 - [x] **P1:** Cache completion data: favorites with mtime checks, command names once per bot, and prefetched nested directory entries; avoid a disk read per keystroke.
 - [x] **P1:** Bound or weakly reference `_voice_locks` so long-running processes do not retain every guild and channel key.
 - [x] **P1:** Pre-warm the configured model after connect and evict idle models after a configurable timeout; expose `--preload-model` and `--whisper-idle-seconds`.
-- [ ] **P1:** Drop unused `librosa` and `soundfile` dependencies (about 225 MB of site-packages); keep `scipy` unless install size matters more than the anti-alias filter.
+- [x] **P1:** Drop unused `librosa` and `soundfile` dependencies (about 225 MB of site-packages); keep `scipy` unless install size matters more than the anti-alias filter.
 - [ ] **P2:** Prototype one CUDA model instance with `num_workers` instead of N full copies; gate on measured VRAM and throughput.
 - [ ] **P2:** Diff TUI status strings before updating widgets; compute latency percentiles incrementally instead of sorting every second.
 - [ ] **P2:** Add streaming resampling state across blocks to avoid boundary artifacts and repeated filter warm-up.

@@ -257,7 +257,11 @@ class Terminal:
     def completion_commands(self):
         if self._command_names is None:
             names = {":cd", ":ls", ":pwd", ":quit", ":use", ":where"}
-            names.update(self.bot.all_commands)
+            names.update(
+                name
+                for name, command in self.bot.all_commands.items()
+                if not command.extras.get("discord_only")
+            )
             self._command_names = sorted(names)
         return self._command_names
 
@@ -374,6 +378,8 @@ class Terminal:
             attachments=[], created_at=discord.utils.utcnow(), edited_at=None, _state=self.bot._connection,
         )
         ctx = await self.bot.get_context(message, cls=TerminalContext)
+        if ctx.command is not None and ctx.command.extras.get("discord_only"):
+            ctx.command = None
         ctx.reply = self.reply
         return ctx
 

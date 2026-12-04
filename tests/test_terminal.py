@@ -28,7 +28,7 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         await self.enterAsyncContext(self.bot)
         self.bot._connection.user = SimpleNamespace(id=1, display_name="Owner", voice=None)
         self.bot._ready.set()
-        for name in ("ping", "join", "vc_active", "log", "list", "discover", "stats", "record", "sessions"):
+        for name in ("ping", "join", "vc_active", "log", "rolling", "list", "discover", "stats", "record", "sessions"):
             self.bot.add_command(app.bot.get_command(name).copy())
         self.console = terminal.Terminal(self.bot, ">")
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
@@ -112,6 +112,14 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
             await self.console.execute("log 5")
         self.assertIn("kept after leave", self.output.getvalue())
 
+    async def test_rolling_is_unavailable_in_the_terminal(self):
+        self.assertNotIn("rolling", self.console.completion_commands())
+        await self.console.execute("help")
+        self.assertNotIn("rolling", self.output.getvalue())
+        for line in ("help rolling", "rolling", ">rolling 3"):
+            await self.console.execute(line)
+            self.assertTrue(self.output.getvalue().endswith("Unknown command. Type help to list commands.\n"))
+
     async def test_prefix_that_overlaps_command_name(self):
         self.console.prefix = "p"
         with patch.object(app, "COMMAND_PREFIX", "p"):
@@ -187,6 +195,21 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(app.EphemeralContext, "send", new_callable=AsyncMock) as send:
             await self.bot.invoke(await self.bot.get_context(message))
         return send
+
+    async def test_discord_rolling_shows_the_requested_tail_of_the_routed_archive(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(app.config, "settings", replace(app.config.settings, recordings_dir=root)))
+        channel = Mock(spec=discord.DMChannel, id=44, guild=None)
+        app.last_recorded_channel[44] = 17
+        directory = root / "20261202T120000Z-17-test"
+        directory.mkdir()
+        (directory / "transcript.txt").write_text("first\nsecond\nthird\n", encoding="utf-8")
+
+        send = await self.invoke_discord(channel, ">rolling 2")
+
+        self.assertEqual(send.await_args.args[0], "Rolling transcript:\nsecond\nthird")
+        self.assertIsNone(send.await_args.kwargs["delete_after"])
+        self.assertFalse(self.bot.rolling_tasks)
 
     async def test_discord_private_join_can_be_recorded_from_terminal(self):
         channel = Mock(spec=discord.DMChannel, id=44, guild=None)

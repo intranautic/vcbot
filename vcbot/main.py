@@ -90,12 +90,24 @@ class EphemeralHelpCommand(commands.DefaultHelpCommand):
     def get_destination(self):
         return self.context
 
+    async def filter_commands(self, commands, /, **kwargs):
+        if isinstance(self.context, TerminalContext):
+            commands = [command for command in commands if not command.extras.get("discord_only")]
+        return await super().filter_commands(commands, **kwargs)
+
+    async def send_command_help(self, command):
+        if isinstance(self.context, TerminalContext) and command.extras.get("discord_only"):
+            await self.get_destination().send("Unknown command. Type help to list commands.")
+            return
+        await super().send_command_help(command)
+
 
 class SelfBot(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.model_tasks = set()
         self.model_lifecycle_started = False
+        self.rolling_tasks = {}
 
     async def get_context(self, message, /, *, cls=EphemeralContext):
         return await super().get_context(message, cls=cls)
@@ -117,10 +129,11 @@ class SelfBot(commands.Bot):
 
     async def close(self):
         try:
-            for task in tuple(self.model_tasks):
+            tasks = self.model_tasks | set(self.rolling_tasks.values())
+            for task in tasks:
                 task.cancel()
-            if self.model_tasks:
-                await asyncio.gather(*self.model_tasks, return_exceptions=True)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await super().close()
         finally:
             await wait_for_recordings()
@@ -1583,6 +1596,15 @@ async def retranscribe(ctx: commands.Context, *, args: str = ""):
         )
 
 
+def conversation_recording(ctx):
+    # Only display transcripts in their own chat or an explicitly routed chat.
+    voice = conversation_voice(ctx)
+    channel_id = getattr(getattr(voice, "channel", None), "id", None)
+    if channel_id is None:
+        channel_id = last_recorded_channel.get(ctx.channel.id, ctx.channel.id)
+    return channel_id, voice.recording if voice else None
+
+
 @bot.command(usage="n", ignore_extra=False)
 async def log(ctx: commands.Context, n: int):
     """Show the last n transcript lines. Zero or negative integers return no lines."""
@@ -1608,12 +1630,7 @@ async def log(ctx: commands.Context, n: int):
             return
         text = await asyncio.to_thread(transcript_tail, 0, n, path)
     else:
-        # Only display transcripts in their own chat or an explicitly routed chat.
-        voice = conversation_voice(ctx)
-        channel_id = getattr(getattr(voice, "channel", None), "id", None)
-        if channel_id is None:
-            channel_id = last_recorded_channel.get(ctx.channel.id, ctx.channel.id)
-        recording = voice.recording if voice else None
+        channel_id, recording = conversation_recording(ctx)
         if recording is not None and recording.audio_only:
             await ctx.send("This recording is audio only and has no transcript.")
             return
@@ -1629,6 +1646,79 @@ async def log(ctx: commands.Context, n: int):
             await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
         else:
             await ctx.send(file=discord.File(io.BytesIO(text.encode("utf-8")), filename="transcript.txt"))
+
+
+def rolling_content(text):
+    header = "Rolling transcript:\n"
+    if not text:
+        return header + "No transcription lines yet."
+    remaining = 4000 - len(header.encode("utf-16-le"))
+    lines = []
+    for line in reversed(text.split("\n")):
+        encoded = line.encode("utf-16-le")
+        if len(encoded) > remaining:
+            if not lines:
+                lines.append(encoded[:remaining - 2].decode("utf-16-le", errors="ignore") + "…")
+            break
+        lines.append(line)
+        remaining -= len(encoded) + 2  # Include the separator before the next line.
+    return header + "\n".join(reversed(lines))
+
+
+async def update_rolling(bot, chat_id, message, recording, size, changed, content):
+    try:
+        while True:
+            await changed.wait()
+            changed = recording.transcript_changed
+            finished = recording.transcript_finished
+            text = await asyncio.to_thread(transcript_tail, recording.channel_id, size, recording.transcript_path)
+            updated = rolling_content(text)
+            if updated != content:
+                try:
+                    await message.edit(content=updated, allowed_mentions=discord.AllowedMentions.none())
+                except (discord.NotFound, discord.Forbidden):
+                    return
+                except discord.HTTPException:
+                    logger.warning("Could not update rolling transcript (chat=%s)", chat_id, exc_info=True)
+                else:
+                    content = updated
+            if finished:
+                return
+    except (OSError, UnicodeError):
+        logger.warning("Could not read rolling transcript (chat=%s)", chat_id, exc_info=True)
+    finally:
+        if bot.rolling_tasks.get(chat_id) is asyncio.current_task():
+            del bot.rolling_tasks[chat_id]
+
+
+@bot.command(usage="[size=15]", ignore_extra=False, extras={"discord_only": True})
+async def rolling(ctx: commands.Context, size: int = 15):
+    """Display the latest transcript lines in a message that updates as you record."""
+    if size <= 0:
+        await ctx.send("Rolling transcript size must be a positive integer.")
+        return
+    channel_id, recording = conversation_recording(ctx)
+    if recording is not None and recording.audio_only:
+        await ctx.send("This recording is audio only and has no transcript.")
+        return
+    # No Discord message can show more than this many lines.
+    size = min(size, 2000)
+    path = recording.transcript_path if recording else None
+    changed = recording.transcript_changed if recording and not recording.transcript_finished else None
+    text = await asyncio.to_thread(transcript_tail, channel_id, size, path)
+    if text is None:
+        await ctx.send("No recording found for this channel.")
+        return
+    content = rolling_content(text)
+    message = await ctx.send(content, delete_after=None, allowed_mentions=discord.AllowedMentions.none())
+    chat_id = ctx.channel.id
+    previous = ctx.bot.rolling_tasks.pop(chat_id, None)
+    if previous is not None:
+        previous.cancel()
+    if changed is not None:
+        ctx.bot.rolling_tasks[chat_id] = asyncio.create_task(
+            update_rolling(ctx.bot, chat_id, message, recording, size, changed, content)
+        )
 
 
 @bot.command()
@@ -1689,6 +1779,8 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
         await ctx.send("Use this command in a server text channel.")
     elif ctx.command is log and isinstance(error, commands.UserInputError):
         await ctx.send(f"Usage: `{COMMAND_PREFIX}log n`, where `n` is an integer.")
+    elif ctx.command is rolling and isinstance(error, commands.UserInputError):
+        await ctx.send(f"Usage: `{COMMAND_PREFIX}rolling [size]`, where `size` is a positive integer (default 15).")
     elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
         await ctx.send(
             f"Usage: `{COMMAND_PREFIX}join [voice channel]` in a server, "

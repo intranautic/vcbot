@@ -12,7 +12,7 @@ from weakref import WeakKeyDictionary, WeakValueDictionary
 import discord
 from discord.ext import commands
 
-from vcbot import config, main as app
+from vcbot import config, main as app, transcription
 from vcbot.transcription import LevelWindow
 
 
@@ -469,6 +469,51 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(attachment.close)
         self.assertEqual(attachment.filename, "transcript.txt")
         self.assertEqual(attachment.fp.read(), text.encode())
+
+    async def test_rolling_keeps_updates_written_while_sending_and_draining(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(config, "settings", config.Settings(recordings_dir=root)))
+        self.enterContext(patch.object(transcription, "get_stream_pool", return_value=Mock(max_streams=1)))
+        recording = transcription.Recording(self.ctx.channel, "tiny")
+        self.addAsyncCleanup(recording.finish)
+        recording.echo_transcript = False
+        self.ctx.bot.voice_client = self.voice
+        self.ctx.bot.rolling_tasks = {}
+        self.voice.recording = recording
+        message = SimpleNamespace(edit=AsyncMock())
+        edited = asyncio.Event()
+        message.edit.side_effect = lambda **kwargs: edited.set()
+
+        async def send(content, **kwargs):
+            recording._submit_write(recording._write_line, "During send @everyone")
+            await asyncio.gather(*recording.pending_writes)
+            return message
+
+        self.ctx.send.side_effect = send
+        with patch.object(app, "transcript_tail", wraps=app.transcript_tail) as tail:
+            await self.invoke_command("rolling")
+            tail.assert_called_with(10, 15, recording.transcript_path)
+        self.assertIn("No transcription lines yet", self.ctx.send.await_args.args[0])
+        self.assertIsNone(self.ctx.send.await_args.kwargs["delete_after"])
+        task = self.ctx.bot.rolling_tasks[10]
+        try:
+            await asyncio.wait_for(edited.wait(), 2)
+            self.assertIn("During send @everyone", message.edit.await_args.kwargs["content"])
+            self.assertFalse(message.edit.await_args.kwargs["allowed_mentions"].everyone)
+            recording._submit_write(recording._write_line, "Final transcription")
+            await recording.finish()
+            await asyncio.wait_for(task, 2)
+            self.assertTrue(message.edit.await_args.kwargs["content"].endswith("Final transcription"))
+            self.assertFalse(self.ctx.bot.rolling_tasks)
+            self.ctx.send.assert_awaited_once()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def test_rolling_preserves_newest_lines_within_discord_utf16_limit(self):
+        text = "🎶" * 1000
+        self.assertEqual(app.rolling_content(f"{text}\nnewest"), "Rolling transcript:\nnewest")
+        self.assertLessEqual(len(app.rolling_content(text).encode("utf-16-le")), 4000)
 
     async def test_gpu_reports_status_without_voice_connection(self):
         with patch.object(app, "gpu_status", return_value="ROCm available") as status:

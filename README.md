@@ -213,6 +213,7 @@ other users can invoke `@mention >tts ...`.
 | `>levels` | Show each speaker's last packet and peak decoded level over five seconds while recording. Reports speech detection when VAD is on. |
 | `>vad` | Toggle Silero VAD on or off. Applies to the active recording immediately and becomes the default for later recordings. |
 | `>log <n>` | Show the last `n` lines of the current or latest transcript. Long results are sent as an attachment. |
+| `>rolling [size]` | Discord chat only. Post the latest transcript lines (default: 15) and edit that message as the current recording produces text. The message keeps the newest lines that fit and remains in chat after recording ends. Run it again to start updating a new message. |
 | `>sessions [list]` or `>sessions show <session ID> [lines]` | Browse saved recordings and read transcripts in the local terminal, even after leaving voice. |
 | `>mark <label>` | Add a bookmark to the active recording's capture-relative timeline. |
 | `>export [session ID] [srt\|vtt\|json]` | Export a saved transcript with timestamps and markers. Defaults to SRT and the active or latest session. |
