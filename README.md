@@ -235,8 +235,9 @@ timeline.
 Timestamped transcript segments are stored in `segments.jsonl` beside each
 recording, and timeline events in `markers.jsonl`. Exports combine both:
 `>export srt`, `>export vtt`, and `>export json` write `transcript.srt`,
-`transcript.vtt`, or `transcript.json` in the session directory. In Discord the
-file is attached to the reply. Retranscription writes each run to
+`transcript.vtt`, or `transcript.json` in the session directory. Discord replies
+attach the file only in the channel where the recording was made.
+Retranscription writes each run to
 `retranscriptions/<timestamp>-<model>-<language>-<range>/` with its own
 transcript, segments, markers, speaker names, and request settings, leaving the
 original recording untouched. Times accept seconds, `MM:SS`, or `HH:MM:SS`.

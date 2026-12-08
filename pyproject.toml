@@ -22,13 +22,12 @@ classifiers = [
     "Topic :: Multimedia :: Sound/Audio :: Speech",
 ]
 
-# Anything imported at module scope in vcbot/ has to be declared here, even when
-# another dependency already pulls it in: `discord.py-self[voice]` supplies davey,
-# PyNaCl and audioop-lts, but speech.py and transcription.py import them directly.
 dependencies = [
-    "discord.py-self[voice]==2.1.0",
+    # Declare the voice dependencies directly: the 2.1.0 voice extra caps
+    # PyNaCl below the release that fixes CVE-2025-69277.
+    "discord.py-self==2.1.0",
     "davey==0.1.0",
-    "PyNaCl>=1.5,<1.6",
+    "PyNaCl>=1.6.2,<2",
     # audioop left the standard library in 3.13 and speech.py still uses it.
     "audioop-lts>=0.2.2; python_version >= '3.13'",
     "faster-whisper==1.2.1",

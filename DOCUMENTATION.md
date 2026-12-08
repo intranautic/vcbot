@@ -10,7 +10,7 @@ recovered from source. Versions the notes below describe:
 | faster-whisper | 1.2.1 |
 | ctranslate2 | 4.9.1 |
 | davey | 0.1.0 |
-| PyNaCl | 1.5.0 |
+| PyNaCl | 1.6.2 |
 
 Sources:
 
@@ -80,7 +80,7 @@ bytes 8-11 ssrc
    the 24-byte nonce XChaCha20-Poly1305 requires.
 4. `payload = Aead(secret_key).decrypt(packet[header_size:-4],
    aad=packet[:header_size], nonce=nonce)`. The header, including the extension
-   preamble, is authenticated as associated data. PyNaCl 1.5.0's
+   preamble, is authenticated as associated data. PyNaCl's
    `Aead.decrypt(ciphertext, aad=b'', nonce=None, encoder=...)` does take the
    nonce — the 2-argument form in older examples is only valid at construction
    time.

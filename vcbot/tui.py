@@ -309,11 +309,11 @@ class LiveConsole(App):
                 if not recording.audio_only:
                     lines.append(f"Whisper: {recording.model_name} · {recording.streams.device} · {recording.language}")
                 lines.append(f"Speaker streams tracked: {len(voice.speakers)}")
-                health = recording.health(voice.speakers.values(), asyncio.get_running_loop().time())
+                now = asyncio.get_running_loop().time()
+                health = recording.health(voice.speakers.values(), now)
                 lines.extend(line.replace("**", "").replace("`", "") for line in health)
                 try:
-                    now = asyncio.get_running_loop().time()
-                    levels_by_user = voice.level_snapshot(now)
+                    levels_by_user = voice.level_snapshot(now, include_packets=False)
                 except (AttributeError, TypeError):
                     levels_by_user = {}
                 if isinstance(levels_by_user, dict) and levels_by_user:

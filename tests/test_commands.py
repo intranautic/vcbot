@@ -627,7 +627,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_export_attaches_vtt_for_a_session_id(self):
         root = Path(self.enterContext(TemporaryDirectory()))
-        session = root / "20260101T000000Z-17-abc"
+        session = root / "20260101T000000Z-10-abc"
         session.mkdir()
         (session / "transcript.txt").write_text("User (1): hello\n", encoding="utf-8")
         (session / "segments.jsonl").write_text(
@@ -641,6 +641,29 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(attachment.filename, "transcript.vtt")
         self.assertIn("WEBVTT", attachment.fp.read().decode())
         self.assertTrue((session / "transcript.vtt").is_file())
+
+    async def test_export_keeps_other_channels_local_for_archived_and_active_sessions(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        session = root / "20260101T000000Z-17-abc"
+        session.mkdir()
+        (session / "transcript.txt").touch()
+        (session / "segments.jsonl").write_text(
+            '{"start": 0, "end": 1, "text": "private transcript"}\n', encoding="utf-8",
+        )
+        self.voice.channel = SimpleNamespace(id=17)
+        self.voice.recording = SimpleNamespace(directory=session, channel_id=17)
+        self.ctx.bot.voice_client = self.voice
+        self.ctx.bot.voice_clients = [self.voice]
+        with patch.object(config, "settings", config.Settings(recordings_dir=root)):
+            for args in (session.name + " srt", "srt"):
+                with self.subTest(args=args):
+                    await self.invoke_command("export", args=args)
+                    reply = self.ctx.send.await_args
+                    self.assertEqual(reply.kwargs, {})
+                    self.assertIn("Saved **transcript.srt** locally", reply.args[0])
+                    path = session / "transcript.srt"
+                    self.assertIn("private transcript", path.read_text(encoding="utf-8"))
+                    path.unlink()
 
     async def test_retranscribe_refuses_the_active_recording(self):
         self.ctx.bot.voice_client = self.voice
@@ -660,8 +683,16 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         session.mkdir()
         (session / "transcript.txt").write_text("User (42): hello\n", encoding="utf-8")
         (session / "status").write_text("complete\n", encoding="ascii")
+        older = [
+            marker
+            for index in range(50)
+            for marker in (
+                {"time": index, "kind": "gap", "speaker": 43, "packets": 1},
+                {"time": index, "kind": "mark", "label": f"old bookmark {index}"},
+            )
+        ]
         (session / "markers.jsonl").write_text(
-            "\n".join(json.dumps(record) for record in (
+            "\n".join(json.dumps(record) for record in (*older,
                 {"time": 2.0, "kind": "gap", "speaker": 42, "packets": 9,
                  "label": "9 packet(s) missing"},
                 {"time": 1.0, "kind": "mark", "label": "intro"},
@@ -673,7 +704,10 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(config, "settings", config.Settings(recordings_dir=root)):
             await app.sessions.callback(ctx, args=f"show {session.name}")
         output = ctx.send.await_args.args[0]
-        self.assertIn("**Gap timeline:** 1 event(s) · 9 packet(s) missing", output)
+        self.assertIn("**Gap timeline:** 51 event(s) · 59 packet(s) missing", output)
+        self.assertEqual(output.count("user 43 · 1 packet(s) missing"), 49)
+        self.assertEqual(output.count("mark: old bookmark "), 49)
+        self.assertNotIn("mark: old bookmark 0", output)
         self.assertIn("[00:00:02] user 42 · 9 packet(s) missing", output)
         self.assertIn("**Timeline**", output)
         self.assertIn("[00:00:01] mark: intro", output)

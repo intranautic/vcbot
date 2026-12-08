@@ -148,7 +148,7 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
             recording._write_audio(1, bytes(3840), True)
             handle = recording.tracks[1].file
             self.assertIsNotNone(handle)
-            recording._close_files()
+            await recording.finish()
         self.assertTrue(any(
             name == "1.wav" and args == ("wb",)
             and kwargs.get("buffering") == t.WAV_WRITE_BUFFER_BYTES
@@ -162,7 +162,7 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         pcm = bytes(t.WAV_WRITE_BLOCK_BYTES + 12)
         with patch.object(t.wave, "open", return_value=writer):
             recording._write_audio(1, pcm, True)
-            recording._close_files()
+            await recording.finish()
         sizes = [len(call.args[0]) for call in writer.writeframes.call_args_list]
         self.assertEqual(sizes, [t.WAV_WRITE_BLOCK_BYTES, 12])
         self.assertTrue(all(size % t.WAV_FRAME_BYTES == 0 for size in sizes))
@@ -329,6 +329,9 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         voice.recording = recording
         voice.timer = Mock()
         voice.speakers = {17: speaker}
+        voice._packet_lock = threading.Lock()
+        voice._pending_packets = []
+        voice._unmapped_packets = []
         recording.on_stream_available = voice._retry_buffered_speaker
         return voice
 

@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from functools import partial
 from weakref import WeakKeyDictionary, WeakValueDictionary
@@ -30,11 +31,12 @@ from .exports import (
     RETRANSCRIPTIONS,
     export_text,
     format_timestamp,
+    iter_markers,
     parse_retranscribe,
-    read_markers,
     retranscribe_session,
     validate_retranscription,
 )
+from .files import atomic_write_text
 from .speech import (
     VOICE_PATTERN,
     available_voices,
@@ -1404,6 +1406,43 @@ async def vad(ctx: commands.Context):
         await ctx.send(f"VAD {'on' if enabled else 'off'} for the next `{COMMAND_PREFIX}record`.")
 
 
+def _session_timeline_text(directory):
+    marker_lines = deque(maxlen=50)
+    gap_lines = deque(maxlen=50)
+    gap_count = gap_total = 0
+    for marker in iter_markers(directory):
+        kind = str(marker.get("kind") or "marker")
+        try:
+            when = format_timestamp(marker["time"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if kind == "gap":
+            packets = marker.get("packets")
+            if not isinstance(packets, int):
+                match = re.search(r"[0-9]+", str(marker.get("label") or ""))
+                packets = int(match.group()) if match else 0
+            if packets:
+                gap_count += 1
+                gap_total += packets
+                speaker = marker.get("speaker")
+                gap_lines.append(
+                    f"[{when}] user {speaker} · {packets} packet(s) missing"
+                    if speaker is not None else f"[{when}] {packets} packet(s) missing"
+                )
+            continue
+        label = f": {marker['label']}" if marker.get("label") else ""
+        marker_lines.append(f"[{when}] {kind}{label}")
+    detail = ""
+    if gap_lines:
+        detail += (
+            f"\n\n**Gap timeline:** {gap_count} event(s) · "
+            f"{gap_total} packet(s) missing\n" + "\n".join(gap_lines)
+        )
+    if marker_lines:
+        detail += "\n\n**Timeline**\n" + "\n".join(marker_lines)
+    return detail
+
+
 @bot.command(usage="[list [--channel ID] [--speaker ID] [--since YYYY-MM-DD] [--limit N] | show ID [lines]]")
 async def sessions(ctx: commands.Context, *, args: str = ""):
     """Browse recordings or read a transcript by session ID in the terminal."""
@@ -1425,39 +1464,8 @@ async def sessions(ctx: commands.Context, *, args: str = ""):
             count = int(words[2]) if len(words) == 3 else 50
             text = ("Audio-only recording. Per-speaker WAVs are in the session directory." if session.audio_only
                     else await asyncio.to_thread(transcript_tail, session.channel_id, count, session.transcript))
-            markers = await asyncio.to_thread(read_markers, session.directory)
-            marker_lines = []
-            gap_lines = []
-            gap_total = 0
-            for marker in markers:
-                kind = str(marker.get("kind") or "marker")
-                try:
-                    when = format_timestamp(marker["time"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                if kind == "gap":
-                    packets = marker.get("packets")
-                    if not isinstance(packets, int):
-                        match = re.search(r"[0-9]+", str(marker.get("label") or ""))
-                        packets = int(match.group()) if match else 0
-                    if packets:
-                        gap_total += packets
-                        speaker = marker.get("speaker")
-                        gap_lines.append(
-                            f"[{when}] user {speaker} · {packets} packet(s) missing"
-                            if speaker is not None else f"[{when}] {packets} packet(s) missing"
-                        )
-                    continue
-                label = f": {marker['label']}" if marker.get("label") else ""
-                marker_lines.append(f"[{when}] {kind}{label}")
             detail = text or "No transcription lines yet."
-            if gap_lines:
-                detail += (
-                    f"\n\n**Gap timeline:** {len(gap_lines)} event(s) · "
-                    f"{gap_total} packet(s) missing\n" + "\n".join(gap_lines[-50:])
-                )
-            if marker_lines:
-                detail += "\n\n**Timeline**\n" + "\n".join(marker_lines[-50:])
+            detail += await asyncio.to_thread(_session_timeline_text, session.directory)
             await ctx.send(f"{session.directory.name} · {await session_status(session)}\n{detail}")
             return
 
@@ -1512,14 +1520,14 @@ async def export(ctx: commands.Context, *, args: str = ""):
         filename, text = await asyncio.to_thread(
             export_text, session.directory, fmt, session_id=session.directory.name,
         )
-        await asyncio.to_thread(
-            (session.directory / filename).write_text, text, encoding="utf-8",
-        )
+        await asyncio.to_thread(atomic_write_text, session.directory / filename, text)
     except (OSError, ValueError) as error:
         await ctx.send(f"Couldn't export this session: {error}")
         return
     if isinstance(ctx, TerminalContext):
         await ctx.send(f"Exported **{filename}** to `{session.directory / filename}`.")
+    elif session.channel_id != ctx.channel.id:
+        await ctx.send(f"Saved **{filename}** locally. Attachments are only sent in the recording's channel.")
     else:
         await ctx.send(
             file=discord.File(io.BytesIO(text.encode("utf-8")), filename=filename),

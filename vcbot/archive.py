@@ -4,7 +4,10 @@ import argparse
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
+from heapq import nlargest
 from pathlib import Path
+
+from .files import atomic_write_text
 
 SESSION_ID = re.compile(r"([0-9]{8}T[0-9]{6}Z)-([0-9]{1,20})-[a-z0-9_]+")
 STATUS_FILE = "status"
@@ -25,10 +28,7 @@ class Session:
 
 
 def write_status(directory, status):
-    marker = directory / STATUS_FILE
-    temporary = marker.with_suffix(".tmp")
-    temporary.write_text(status + "\n", encoding="ascii")
-    temporary.replace(marker)
+    atomic_write_text(directory / STATUS_FILE, status + "\n", encoding="ascii")
 
 
 def _read_session(directory):
@@ -56,21 +56,24 @@ def _read_session(directory):
     return Session(directory, int(channel), started, status, audio_only)
 
 
+def _matching_sessions(root, channel, speaker, since):
+    for directory in root.iterdir():
+        session = _read_session(directory)
+        if session is None or (channel is not None and session.channel_id != channel):
+            continue
+        if since is not None and session.started.date() < since:
+            continue
+        if speaker is not None and not (directory / f"{speaker}.wav").is_file():
+            continue
+        yield session
+
+
 def list_sessions(root, *, channel=None, speaker=None, since=None, limit=20):
-    sessions = []
+    sessions = _matching_sessions(root, channel, speaker, since)
     try:
-        for directory in root.iterdir():
-            session = _read_session(directory)
-            if session is None or (channel is not None and session.channel_id != channel):
-                continue
-            if since is not None and session.started.date() < since:
-                continue
-            if speaker is not None and not (directory / f"{speaker}.wav").is_file():
-                continue
-            sessions.append(session)
+        return nlargest(limit, sessions, key=lambda session: (session.started, session.directory.name))
     except FileNotFoundError:
         return []
-    return sorted(sessions, key=lambda session: (session.started, session.directory.name), reverse=True)[:limit]
 
 
 def find_session(root, session_id):

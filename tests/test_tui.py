@@ -205,7 +205,8 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
         voice.is_paused.return_value = False
         voice.finishing = None
         voice.speakers = {7: object()}
-        voice.level_snapshot.side_effect = lambda now: {7: LevelWindow(0.5, now, ())}
+        peak = 0.5
+        voice.level_snapshot.side_effect = lambda now, *, include_packets: {7: LevelWindow(peak, now, ())}
         recording = Mock()
         recording.audio_only = False
         recording.model_name = "base"
@@ -225,10 +226,11 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Alice (7)", levels)
                 self.assertIn("50%", levels)
                 self.assertIn("█", levels)
-                voice.level_snapshot.side_effect = lambda now: {7: LevelWindow(1.0, now, ())}
+                peak = 1.0
                 await dashboard.refresh_status()
                 levels = str(dashboard.query_one("#levels", Static).content)
                 self.assertIn("100%", levels)
+                self.assertFalse(voice.level_snapshot.call_args.kwargs["include_packets"])
 
     async def test_queue_shortcuts_route_through_existing_commands(self):
         voice = Mock()

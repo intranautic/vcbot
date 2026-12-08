@@ -1,11 +1,10 @@
 """Discord voice destination access and persistent bookmarks."""
 
 import json
-import os
 import re
-from tempfile import NamedTemporaryFile
 
 from . import config
+from .files import atomic_write_text
 
 
 def joinable_voice_channels(guild):
@@ -72,20 +71,9 @@ def read_favorites(account_id):
 
 def write_favorites(account_id, favorites):
     path = _favorite_path(account_id)
-    temporary = None
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as file:
-            temporary = file.name
-            json.dump(favorites, file, sort_keys=True)
-        os.replace(temporary, path)
-        temporary = None
-        _favorites_cache.pop(path, None)
+        atomic_write_text(path, json.dumps(favorites, sort_keys=True))
     except OSError as error:
         raise ValueError("Couldn't save your voice favorites.") from error
-    finally:
-        if temporary is not None:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
+    _favorites_cache.pop(path, None)

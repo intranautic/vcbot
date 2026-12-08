@@ -56,6 +56,9 @@ RTP_JITTER_FRAMES = 4
 RTP_JITTER_SECONDS = 0.08
 # Coalesce socket-thread wakeups during bursts without waiting for a batch to fill.
 RTP_DISPATCH_BATCH = 16
+RTP_DISPATCH_BACKLOG = 512  # Keep memory bounded when the event loop falls behind.
+RTP_SPEAKER_WAIT_SECONDS = 0.12
+RTP_SPEAKER_BACKLOG = 64
 GAP_MARKER_PACKETS = 8  # Smaller losses stay in counters and out of the timeline.
 GAP_COALESCE_SECONDS = 1.5  # Merge nearby losses from the same speaker into one marker.
 UDP_KEEPALIVE_SECONDS = 5.0
@@ -518,6 +521,7 @@ class Recording:
         self.rtp_late = 0
         self.rtp_reordered = 0
         self.rtp_duplicates = 0
+        self.rtp_dispatch_dropped = 0
         self.last_decoded_at = None
         self.transcript_lines = 0
         self.transcription_errors = 0
@@ -547,7 +551,7 @@ class Recording:
             f"**Voice packets:** {self.rtp_received} received · {self.rtp_decoded} decoded · "
             f"{self.rtp_errors} decode errors · {self.rtp_reordered} reordered · "
             f"{lost} lost ({loss:.1f}%) · {self.rtp_late} late · "
-            f"{self.rtp_duplicates} duplicates"
+            f"{self.rtp_duplicates} duplicates · {self.rtp_dispatch_dropped} dropped from receive queue"
         )
         if speakers is not None:
             summary += f" · {sum(len(speaker.jitter) for speaker in speakers)} held in jitter"
@@ -1215,7 +1219,10 @@ class TranscribingVoiceClient(discord.VoiceClient):
         self._rtp_key = None
         self._rtp_cipher = None
         self._packet_lock = threading.Lock()
-        self._packet_batch = None
+        self._pending_packets: deque[tuple[Recording, bytes, float]] = deque(maxlen=RTP_DISPATCH_BACKLOG)
+        self._unmapped_packets: deque[tuple[int, Recording, bytes, float]] = deque(maxlen=RTP_SPEAKER_BACKLOG)
+        self._voice_ready_at = float("-inf")
+        self._packet_drain_scheduled = False
         self._receiving = False
         return VoiceConnectionState(self, hook=self._voice_event)
 
@@ -1230,6 +1237,10 @@ class TranscribingVoiceClient(discord.VoiceClient):
     async def _voice_event(self, ws, message):
         op, data = message["op"], message["d"]
         if op == ws.READY:
+            with self._packet_lock:
+                self._voice_ready_at = self.loop.time()
+                self._pending_packets.clear()
+            self._unmapped_packets.clear()
             if self.recording is not None:
                 self.recording.add_marker("reconnect", "voice gateway reconnected")
             self._clear_speakers()
@@ -1250,6 +1261,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                     if other_ssrc != ssrc and other.user_id == user_id:
                         self._retire_speaker(self.speakers.pop(other_ssrc))
                 self.speakers[ssrc] = Speaker(user_id)
+                self._replay_speaker_packets(ssrc)
         elif op == ws.CLIENT_DISCONNECT:
             user_id = int(data["user_id"])
             for ssrc, speaker in list(self.speakers.items()):
@@ -1324,7 +1336,8 @@ class TranscribingVoiceClient(discord.VoiceClient):
             speaker.level_buckets.append((bucket, peak))
         TranscribingVoiceClient._prune_levels(speaker, now)
 
-    def level_snapshot(self, now):
+    def level_snapshot(self, now, *, include_packets=True):
+        """Return rolling peaks and, optionally, the PCM needed for speech detection."""
         levels = {}
         for speaker in self.speakers.values():
             if speaker.user_id in self.recording.excluded:
@@ -1332,46 +1345,78 @@ class TranscribingVoiceClient(discord.VoiceClient):
             TranscribingVoiceClient._prune_levels(speaker, now)
             peak = max((value for _, value in speaker.level_buckets), default=0.0)
             packets = tuple(
-                (stamp, pcm) for stamp, pcm in speaker.recent_audio
-                if now - stamp <= LEVEL_RING_SECONDS
-            )
+                packet for packet in speaker.recent_audio if now - packet[0] <= LEVEL_RING_SECONDS
+            ) if include_packets else ()
             levels[speaker.user_id] = LevelWindow(peak, speaker.level_at, packets)
         return levels
 
-    def _receive(self, packet):
-        # The library reads UDP on a separate thread; confine speaker state to the loop.
+    def _receive(self, packet: bytes) -> None:
+        """Queue voice RTP from the socket thread for decoding on the event loop."""
         received_at = self.loop.time()
         recording = self.recording
-        if recording is not None and len(packet) >= 32 and packet[0] >> 6 == 2 and packet[1] & 0x7F == 120:
-            with self._packet_lock:
-                batch = self._packet_batch
-                if batch is None:
-                    batch = self._packet_batch = []
-                    self.loop.call_soon_threadsafe(self._decode_packets, batch)
-                batch.append((recording, packet, received_at))
-                if len(batch) == RTP_DISPATCH_BATCH:
-                    self._packet_batch = None
+        if recording is None or len(packet) < 32:
+            return
+        if packet[0] >> 6 != 2 or (packet[1] & 0x7F) != 120:
+            return
 
-    def _decode_packets(self, batch):
-        # Detach before decoding: the socket reader can enqueue the next batch
-        # concurrently and never waits for authentication or Opus processing.
         with self._packet_lock:
-            if self._packet_batch is batch:
-                self._packet_batch = None
+            if received_at < self._voice_ready_at or recording is not self.recording:
+                return
+            if not self._packet_drain_scheduled:
+                self.loop.call_soon_threadsafe(self._decode_packets)
+                self._packet_drain_scheduled = True
+            # The bounded deque drops the oldest packet on overload.
+            if len(self._pending_packets) == self._pending_packets.maxlen:
+                dropped_recording, _, _ = self._pending_packets[0]
+                dropped_recording.rtp_dispatch_dropped += 1
+            self._pending_packets.append((recording, packet, received_at))
+
+    def _decode_packets(self) -> None:
+        with self._packet_lock:
+            batch_size = min(len(self._pending_packets), RTP_DISPATCH_BATCH)
+            batch = [self._pending_packets.popleft() for _ in range(batch_size)]
         for recording, packet, received_at in batch:
             try:
                 self._decode(recording, packet, received_at)
             except Exception:
                 log.exception("Unexpected voice packet decode failure")
+        with self._packet_lock:
+            # Keep the drain reserved through decoding so arrivals don't schedule a second one.
+            if self._pending_packets:
+                self.loop.call_soon(self._decode_packets)
+            else:
+                self._packet_drain_scheduled = False
 
-    def _decode(self, recording, packet, received_at):
+    def _replay_speaker_packets(self, ssrc):
+        # UDP and gateway events arrive independently. Keep the first few
+        # packets until SPEAKING identifies the stream, without guessing a user.
+        cutoff = self.loop.time() - RTP_SPEAKER_WAIT_SECONDS
+        pending = self._unmapped_packets
+        for _ in range(len(pending)):
+            source, recording, packet, received_at = pending.popleft()
+            if recording is not self.recording or received_at < cutoff:
+                continue
+            if source == ssrc:
+                try:
+                    self._decode(recording, packet, received_at, replay=True)
+                except Exception:
+                    log.exception("Unexpected voice packet decode failure")
+            else:
+                pending.append((source, recording, packet, received_at))
+
+    def _decode(self, recording, packet, received_at, *, replay=False):
         if (recording is None or recording is not self.recording or not self.is_connected()
                 or received_at < recording.started_at or self.channel.id != recording.channel_id):
             return
-        recording.rtp_received += 1
+        if not replay:
+            recording.rtp_received += 1
         sequence, timestamp, ssrc = struct.unpack_from(">HII", packet, 2)
         speaker = self.speakers.get(ssrc)
-        if speaker is None or speaker.user_id in recording.excluded:
+        if speaker is None:
+            if not replay:
+                self._unmapped_packets.append((ssrc, recording, packet, received_at))
+            return
+        if speaker.user_id in recording.excluded:
             return
         if received_at < recording.resumed_at.get(speaker.user_id, 0):
             return
@@ -1557,7 +1602,10 @@ class TranscribingVoiceClient(discord.VoiceClient):
             return
 
         recording.rtp_decoded += 1
-        recording.last_decoded_at = now
+        # RTP is decoded in sequence order; UDP arrival times can go backwards.
+        if recording.last_decoded_at is None or now > recording.last_decoded_at:
+            recording.last_decoded_at = now
+        now = max(now, speaker.last_audio)
         if now - speaker.last_audio >= recording.pause_seconds:
             self._flush(speaker, force=True)
         speaker.last_audio = now
@@ -1645,7 +1693,10 @@ class TranscribingVoiceClient(discord.VoiceClient):
                     self._clear_levels(speaker)
             finally:
                 recording.on_stream_available = None
-                self.recording = None
+                with self._packet_lock:
+                    self.recording = None
+                    self._pending_packets.clear()
+                self._unmapped_packets.clear()
                 self._rtp_cipher = self._rtp_key = None
                 self.finishing = self.loop.create_task(recording.finish())
                 _finalizing_recordings.add(self.finishing)

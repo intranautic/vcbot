@@ -65,6 +65,13 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.output.getvalue().endswith(f"{names[1]} · complete\nlast line\n"))
         await self.console.execute("sessions show ../private")
         self.assertTrue(self.output.getvalue().endswith("No recording found for that session ID.\n"))
+        tied = root / "20261203T120000Z-18-z"
+        tied.mkdir()
+        (tied / "transcript.txt").touch()
+        start = len(self.output.getvalue())
+        await self.console.execute("sessions list --limit 1")
+        self.assertEqual(self.output.getvalue()[start:].splitlines(),
+                         ["Recording sessions (newest first)", f"{tied.name} · archived · channel 18"])
 
     async def test_session_archive_does_not_read_or_send_transcripts_to_discord_chat(self):
         ctx = SimpleNamespace(send=AsyncMock())
