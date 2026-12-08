@@ -245,6 +245,12 @@ The local prompt completes command names, `:cd`/`:ls` paths, channel names,
 and saved `@favorite` aliases. Browse with `:ls`, `:cd`, and `:pwd`; press Tab
 to complete. The live Textual dashboard shows per-speaker level meters and
 binds F2 to pause/resume, F3 to skip, and F4 to clear the pending queue.
+Scroll the output with the mouse wheel and drag to select log text, then
+click **Copy** or press **Ctrl+C**. New output follows the bottom of the
+log unless you scroll up or select text. Click the command field to resume typing.
+In the command field, press **↑** and **↓** to browse commands from this and
+previous sessions. Press **↓** past the newest entry to restore your draft.
+**Ctrl+Backspace** (or **Ctrl+W**) deletes the word to the left of the cursor.
 
 In a server, try `>join General Voice` or pass a channel mention or ID. With
 no argument, `>join` uses the voice channel whose chat you are typing in
@@ -302,7 +308,9 @@ and NVIDIA CUDA, and Transformers with PyTorch on AMD ROCm.
 On ROCm, one model can batch up to four ready speakers from the same call
 when their language and decoder prompt match. Each speaker's audio still runs
 in order; lone speakers are processed as soon as their audio is ready. If a
-batch fails, smaller retries let unaffected speakers continue.
+batch fails, smaller retries let unaffected speakers continue. When multiple
+Whisper streams and workers are configured, independent batches from the same
+call can run concurrently, subject to the shared model pool's memory budget.
 If `auto` detects a CUDA setup error and ROCm is unavailable, it reports the CUDA
 error. Use `--whisper-backend cpu` to select CPU explicitly.
 

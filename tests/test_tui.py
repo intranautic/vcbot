@@ -1,6 +1,8 @@
 import asyncio
 import io
+import os
 import sys
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
@@ -15,6 +17,36 @@ from vcbot.tui import LiveConsole, OutputLog
 
 
 class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        state_dir = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_STATE_HOME=state_dir))
+
+    async def test_history_persists_and_restores_the_current_draft(self):
+        bot = Mock(voice_clients=[])
+        bot.is_ready.return_value = False
+        first = LiveConsole(bot, ">")
+        with patch.object(first.commands, "execute", new_callable=AsyncMock):
+            async with first.run_test() as pilot:
+                field = first.query_one(Input)
+                for command in ("one", "two"):
+                    field.value = command
+                    await pilot.press("enter")
+                    await first.command_task
+
+        async with LiveConsole(bot, ">").run_test() as pilot:
+            field = pilot.app.query_one(Input)
+            field.value = "my draft"
+            await pilot.press("up")
+            self.assertEqual(field.value, "two")
+            await pilot.press("up", "up")
+            self.assertEqual(field.value, "one")
+            await pilot.press("down", "down", "down")
+            self.assertEqual(field.value, "my draft")
+            field.value = "play one two"
+            field.cursor_position = len("play one")
+            await pilot.press("ctrl+backspace")
+            self.assertEqual(field.value, "play  two")
+
     async def test_quit_closes_the_live_client(self):
         bot = AsyncMock()
         gateway_started = asyncio.Event()
@@ -109,10 +141,33 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("enter")
                 dashboard.query_one(OutputLog).post_message(events.Print("Speaker: hello\n"))
                 await pilot.pause()
-                lines = "\n".join(line.text for line in dashboard.query_one(OutputLog).lines)
+                lines = dashboard.query_one(OutputLog).text
                 self.assertIn("Pong", lines)
                 self.assertIn("Speaker: hello", lines)
                 send.assert_not_awaited()
+
+    async def test_mouse_selection_survives_new_output_and_copies(self):
+        bot = Mock(voice_clients=[])
+        bot.is_ready.return_value = False
+        dashboard = LiveConsole(bot, ">")
+        async with dashboard.run_test() as pilot:
+            output = dashboard.query_one(OutputLog)
+            output.line_limit = 3
+            output.write("alpha\nbeta")
+            await pilot.pause()
+            x = output.content_region.x - output.region.x
+            y = output.content_region.y - output.region.y + output.wrapped_document.location_to_offset((1, 0)).y
+            await pilot.mouse_down(output, offset=(x, y))
+            await pilot.hover(output, offset=(x + 4, y + 1))
+            await pilot.mouse_up(output, offset=(x + 4, y + 1))
+            output.write("gamma")
+            self.assertEqual(output.text, "alpha\nbeta\ngamma")
+            self.assertEqual(output.selected_text, "alpha\nbeta")
+            await pilot.press("ctrl+c")
+            self.assertEqual(dashboard.clipboard, "alpha\nbeta")
+            dashboard.copy_to_clipboard("")
+            await pilot.click("#copy-log")
+            self.assertEqual(dashboard.clipboard, "alpha\nbeta")
 
     async def test_status_tracks_reconnects_and_reports_recording_health(self):
         voice = Mock()

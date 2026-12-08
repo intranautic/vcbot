@@ -322,6 +322,111 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("User (2): 1 chunks", lines)
         self.assertEqual(t.transcript_tail(17, 2), "\n".join(lines[-2:]))
 
+    def make_live_receiver(self, recording, speaker):
+        client = t.TranscribingVoiceClient
+        voice = object.__new__(client)
+        voice.loop = asyncio.get_running_loop()
+        voice.recording = recording
+        voice.timer = Mock()
+        voice.speakers = {17: speaker}
+        recording.on_stream_available = voice._retry_buffered_speaker
+        return voice
+
+    async def test_ready_buffer_dispatches_without_tick_or_transcript_write_completion(self):
+        recording = t.Recording(self.channel, "base")
+        recording.chunk_bytes = 4
+        recording.pause_seconds = 60
+        speaker = t.Speaker(1, pcm=bytearray(b"next"), last_audio=recording.started_at)
+        voice = self.make_live_receiver(recording, speaker)
+        second_push = asyncio.Event()
+        writer_started = asyncio.Event()
+        release = threading.Event()
+        pushes = []
+        write = recording._write_transcript
+
+        def delayed_write(*args):
+            voice.loop.call_soon_threadsafe(writer_started.set)
+            if not release.wait(5):
+                raise TimeoutError("transcript write was not released")
+            write(*args)
+
+        def transcribe(_, chunk):
+            pushes.append(bytes(chunk.pcm))
+            if chunk.pcm == b"next":
+                voice.loop.call_soon_threadsafe(second_push.set)
+            return "text" if chunk.pcm else ""
+
+        with (
+            patch.object(recording, "_write_transcript", side_effect=delayed_write),
+            patch.object(recording, "_transcribe_chunk", side_effect=transcribe),
+        ):
+            try:
+                recording.save_chunk(1, b"prev", endpoint=False)
+                await asyncio.wait_for(writer_started.wait(), 2)
+                await asyncio.wait_for(second_push.wait(), 2)
+            finally:
+                release.set()
+                await voice.stop_recording()
+        self.assertEqual(pushes, [b"prev", b"next", b""])
+        self.assertEqual(recording.dropped_bytes, 0)
+
+    async def test_stop_with_inflight_audio_drains_retained_pcm_exactly_once(self):
+        recording = t.Recording(self.channel, "base")
+        speaker = t.Speaker(1, pcm=bytearray(b"tail"), last_audio=recording.started_at)
+        voice = self.make_live_receiver(recording, speaker)
+        entered = asyncio.Event()
+        release = threading.Event()
+        pushes = []
+
+        def transcribe(_, chunk):
+            pushes.append((bytes(chunk.pcm), chunk.endpoint))
+            if chunk.pcm == b"prev":
+                voice.loop.call_soon_threadsafe(entered.set)
+                if not release.wait(5):
+                    raise TimeoutError("inference was not released")
+            return ""
+
+        with patch.object(recording, "_transcribe_chunk", side_effect=transcribe):
+            try:
+                recording.save_chunk(1, b"prev", endpoint=False)
+                await asyncio.wait_for(entered.wait(), 2)
+            finally:
+                finished = voice.stop_recording()
+                release.set()
+                await asyncio.wait_for(finished, 5)
+        self.assertEqual(pushes, [(b"prev", False), (b"tail", True)])
+        self.assertIsNone(recording.on_stream_available)
+        with wave.open(str(recording.directory / "1.wav"), "rb") as wav:
+            self.assertEqual(wav.readframes(2), b"prevtail")
+
+    async def test_retry_failure_does_not_strand_another_speaker(self):
+        recording = t.Recording(self.channel, "base")
+        recording.parallelism = 1
+        healthy = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def retry(_, user_id):
+            if user_id == 1:
+                raise ValueError("retry failed")
+
+        def transcribe(_, chunk):
+            if chunk.user_id == 2:
+                loop.call_soon_threadsafe(healthy.set)
+            return ""
+
+        recording.on_stream_available = retry
+        with (
+            patch.object(recording, "_transcribe_chunk", side_effect=transcribe),
+            self.assertLogs(t.log, "ERROR") as logs,
+        ):
+            try:
+                for user_id in (1, 2):
+                    recording.save_chunk(user_id, b"data")
+                await asyncio.wait_for(healthy.wait(), 2)
+            finally:
+                await recording.finish()
+        self.assertIn("user 1", logs.output[0])
+
     async def test_rocm_batches_ready_speakers_with_one_model_lease(self):
         self.pool.device = whisper_backend.ROCM_DEVICE
         self.pool.max_streams = 1
@@ -346,6 +451,40 @@ class RecordingTests(unittest.IsolatedAsyncioTestCase):
         for stage in ("queue", "model_wait", "whisper", "confirmation", "text_ready"):
             self.assertEqual(len(recording.latency[stage]), 2, stage)
         self.assertIsNotNone(recording.first_text_latency)
+
+    async def test_rocm_dispatch_uses_second_worker_without_overlapping_a_speaker(self):
+        self.pool.device = whisper_backend.ROCM_DEVICE
+        recording = t.Recording(self.channel, "tiny")
+        first_started = asyncio.Event()
+        other_started = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+        batches = []
+
+        def process(batch):
+            users = [chunk.user_id for _, chunk in batch]
+            batches.append(users)
+            if len(batches) == 1:
+                loop.call_soon_threadsafe(first_started.set)
+                if not release.wait(5):
+                    raise TimeoutError("first batch was not released")
+            else:
+                loop.call_soon_threadsafe(other_started.set)
+            return {user: ("", None) for user in users}
+
+        with patch.object(recording, "_transcribe_batch", side_effect=process):
+            try:
+                recording.save_chunk(1, bytes(3840))
+                recording.save_chunk(2, bytes(3840))
+                await asyncio.wait_for(first_started.wait(), 2)
+                recording.save_chunk(1, bytes(3840))
+                recording.save_chunk(3, bytes(3840))
+                await asyncio.wait_for(other_started.wait(), 2)
+                self.assertEqual(batches, [[1, 2], [3]])
+            finally:
+                release.set()
+                await asyncio.wait_for(recording.finish(), 5)
+        self.assertEqual(batches[-1], [1])
 
     async def test_rocm_batch_failure_preserves_healthy_speaker(self):
         self.pool.device = whisper_backend.ROCM_DEVICE

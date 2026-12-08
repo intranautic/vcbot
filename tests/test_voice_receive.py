@@ -1,4 +1,5 @@
 import struct
+import threading
 import unittest
 from functools import partial
 from types import SimpleNamespace
@@ -26,12 +27,13 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
             secret_key=bytes(range(32)), _rtp_key=None, _rtp_cipher=None,
             _connection=SimpleNamespace(dave_session=None, dave_protocol_version=0),
             loop=Mock(), _flush=Mock(), _decode=Mock(),
+            _packet_batch=None, _packet_lock=threading.Lock(),
             channel=SimpleNamespace(id=17),
         )
         for name in (
             "_accept_frame", "_decode_frame", "_release_contiguous", "_release_buffered",
             "_release_jitter", "_reset_jitter", "_drain_jitter", "_retire_speaker",
-            "_report_gap",
+            "_report_gap", "_decode_packets",
         ):
             setattr(self.voice, name, partial(getattr(transcription.TranscribingVoiceClient, name), self.voice))
         for name in ("_record_level", "_prune_levels", "_clear_levels"):
@@ -53,7 +55,26 @@ class VoiceReceiveTests(unittest.IsolatedAsyncioTestCase):
         packet = self.make_packet(1)
         for value in (b"short", bytes([0, 120]) + packet[2:], bytes([0x80, 121]) + packet[2:], packet):
             transcription.TranscribingVoiceClient._receive(self.voice, value)
-        self.voice.loop.call_soon_threadsafe.assert_called_once_with(self.voice._decode, self.recording, packet, 10)
+        callback, batch = self.voice.loop.call_soon_threadsafe.call_args.args
+        self.voice.loop.call_soon_threadsafe.assert_called_once()
+        callback(batch)
+        self.voice._decode.assert_called_once_with(self.recording, packet, 10)
+
+    async def test_burst_handoff_preserves_order_and_accepts_arrivals_during_decode(self):
+        packets = [self.make_packet(i) for i in range(transcription.RTP_DISPATCH_BATCH + 3)]
+        receive = partial(transcription.TranscribingVoiceClient._receive, self.voice)
+        for packet in packets[:-1]:
+            receive(packet)
+        schedule = self.voice.loop.call_soon_threadsafe
+        self.assertEqual(schedule.call_count, 2)
+        first, second = [call.args for call in schedule.call_args_list]
+        first[0](first[1])
+        self.voice._decode.side_effect = lambda _, packet, __: receive(packets[-1]) if packet == packets[-3] else None
+        second[0](second[1])
+        self.assertEqual(schedule.call_count, 3)
+        callback, batch = schedule.call_args.args
+        callback(batch)
+        self.assertEqual([call.args[1] for call in self.voice._decode.call_args_list], packets)
 
     async def test_ready_starts_one_udp_listener_and_idle_packets_are_discarded(self):
         client = transcription.TranscribingVoiceClient

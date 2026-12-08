@@ -3,14 +3,19 @@
 import asyncio
 import io
 import logging
+import os
 import sys
 from dataclasses import replace
+from pathlib import Path
 
+from prompt_toolkit.history import FileHistory
 from textual import events
 from textual.app import App, ComposeResult
-from textual.containers import VerticalScroll
+from textual.binding import Binding
+from textual.containers import Horizontal, VerticalScroll
 from textual.theme import BUILTIN_THEMES
-from textual.widgets import Footer, Input, RichLog, Static
+from textual.widgets import Button, Footer, Input, Static, TextArea
+from textual.widgets.text_area import Selection
 
 from .terminal import NO_CHANNEL, Terminal, clean_output
 from .transcription import LEVEL_WINDOW
@@ -30,10 +35,34 @@ def _unsupported_fileno():
     raise io.UnsupportedOperation("fileno")
 
 
-class OutputLog(RichLog):
+class OutputLog(TextArea):
+    line_limit = 1000
+
     def __init__(self):
-        super().__init__(id="output", max_lines=1000, wrap=True)
+        super().__init__(id="output", read_only=True, highlight_cursor_line=False)
         self.pending = {False: "", True: ""}
+        self.has_output = False
+
+    def write(self, text):
+        selection = self.selection
+        follow = self.scroll_y >= self.max_scroll_y and selection.is_empty
+        top = self.scroll_y
+        self.insert(("\n" if self.has_output else "") + text, self.document.end)
+        self.has_output = True
+
+        excess = max(0, self.document.line_count - self.line_limit)
+        if excess:
+            top -= self.wrapped_document.location_to_offset((excess, 0)).y
+            self.delete((0, 0), (excess, 0))
+
+        # Appends must not extend a selection that ended at the old tail.
+        def retained(location):
+            row, column = location
+            return (row - excess, column) if row >= excess else (0, 0)
+
+        self.selection = Selection(retained(selection.start), retained(selection.end))
+        self.history.clear()
+        self.scroll_to(y=self.max_scroll_y if follow else max(0, top), animate=False, immediate=True)
 
     def on_mount(self):
         self.begin_capture_print()
@@ -52,10 +81,53 @@ class OutputLog(RichLog):
             self.write(clean_output("\n".join(lines)))
 
 
+class CommandInput(Input):
+    BINDINGS = [
+        Binding("up", "browse(-1)", show=False),
+        Binding("down", "browse(1)", show=False),
+        Binding("ctrl+backspace", "delete_left_word", show=False),
+    ]
+
+    def __init__(self):
+        super().__init__(placeholder="help, :ls, :use <channel>, F2 pause, F3 skip, F4 clear queue", id="command")
+        state_dir = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+        self.history_path = state_dir / "vcbot" / "command-history"
+        self.store = FileHistory(self.history_path)
+        try:
+            self.entries = list(self.store.load_history_strings())[::-1]
+        except OSError:
+            self.entries = []
+        self.position = len(self.entries)
+        self.draft = ""
+
+    def action_browse(self, step):
+        end = len(self.entries)
+        position = min(end, max(0, self.position + step))
+        if position == self.position:
+            return
+        if self.position == end:
+            self.draft = self.value
+        self.position = position
+        self.value = self.draft if position == end else self.entries[position]
+        self.cursor_position = len(self.value)
+
+    def remember(self, line):
+        if not self.entries or line != self.entries[-1]:
+            self.entries.append(line)
+            try:
+                self.history_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                self.history_path.touch(mode=0o600, exist_ok=True)
+                self.store.store_string(line)
+            except OSError:
+                self.notify("Command history is available for this session only.", severity="warning")
+        self.position = len(self.entries)
+        self.draft = ""
+
+
 class LiveConsole(App):
     TITLE = "vcbot · Live console"
     BINDINGS = [
-        ("ctrl+q", "quit", "Quit"),
+        ("ctrl+c", "quit", "Quit"),
         ("f2", "toggle_pause", "Pause/Resume"),
         ("f3", "skip_track", "Skip"),
         ("f4", "clear_queue", "Clear queue"),
@@ -65,7 +137,9 @@ class LiveConsole(App):
     #dashboard { height: auto; max-height: 45%; border: round $primary; padding: 0 1; }
     #dashboard Static { height: auto; }
     #output { height: 1fr; border: round $primary; }
-    Input { dock: bottom; }
+    #command-bar { height: auto; }
+    #command { width: 1fr; }
+    #copy-log { min-width: 8; width: auto; }
     """
 
     def __init__(self, bot, prefix):
@@ -116,9 +190,20 @@ class LiveConsole(App):
             yield Static(id="levels", markup=False)
         output = OutputLog()
         output.border_title = "Command replies and live output"
+        output.border_subtitle = "Drag to select · Ctrl+C to copy"
         yield output
-        yield Input(placeholder="help, :ls, :use <channel>, F2 pause, F3 skip, F4 clear queue", id="command")
+        with Horizontal(id="command-bar"):
+            yield CommandInput()
+            yield Button("Copy", id="copy-log", tooltip="Copy selected console output")
         yield Footer()
+
+    def on_button_pressed(self, event: Button.Pressed):
+        if event.button.id == "copy-log":
+            output = self.query_one(OutputLog)
+            if output.selected_text:
+                output.action_copy()
+            else:
+                self.notify("Drag across the output to select text first.")
 
     async def on_mount(self):
         self.query_one(Input).focus()
@@ -132,6 +217,7 @@ class LiveConsole(App):
     async def on_input_submitted(self, event: Input.Submitted):
         line = event.value.strip()
         if await self.submit_line(line):
+            event.input.remember(line)
             event.input.clear()
 
     async def submit_line(self, line):

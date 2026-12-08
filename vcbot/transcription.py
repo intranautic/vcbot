@@ -54,6 +54,8 @@ RTP_RESYNC_SECONDS = 5.0
 # network reordering is decoded in sequence without adding audible latency.
 RTP_JITTER_FRAMES = 4
 RTP_JITTER_SECONDS = 0.08
+# Coalesce socket-thread wakeups during bursts without waiting for a batch to fill.
+RTP_DISPATCH_BATCH = 16
 GAP_MARKER_PACKETS = 8  # Smaller losses stay in counters and out of the timeline.
 GAP_COALESCE_SECONDS = 1.5  # Merge nearby losses from the same speaker into one marker.
 UDP_KEEPALIVE_SECONDS = 5.0
@@ -499,6 +501,7 @@ class Recording:
         self.inflight_chunks = {}
         self.queued_bytes = 0
         self.work_ready = asyncio.Event()
+        self.on_stream_available = None
         self.transcript_changed = asyncio.Event()
         self.transcript_finished = False
         self.closing = False
@@ -969,10 +972,12 @@ class Recording:
         inflight = self.inflight
         while True:
             self.work_ready.clear()
+            completed = []
             for user_id, future in list(inflight.items()):
                 if not future.done():
                     continue
                 del inflight[user_id]
+                completed.append(user_id)
                 chunk = self.inflight_chunks.pop(user_id, None)
                 try:
                     result = future.result()
@@ -1005,6 +1010,13 @@ class Recording:
                     self.vad_skipped_chunks += "vad" in chunk.timings and "model_wait" not in chunk.timings
                     for stage, duration in chunk.timings.items():
                         self.latency[stage].append(duration)
+            if self.on_stream_available is not None and not self.closing:
+                for user_id in completed:
+                    if not self.stream_busy(user_id):
+                        try:
+                            self.on_stream_available(self, user_id)
+                        except Exception:
+                            log.exception("Could not retry buffered audio for user %s", user_id)
             self._dispatch(loop, executor, inflight)
             if self.closing and not self.pending and not inflight:
                 return
@@ -1025,10 +1037,11 @@ class Recording:
     def _dispatch(self, loop, executor, inflight):
         """Start transcription for every stream whose previous chunk has finished."""
         if self.streams.device == ROCM_DEVICE:
-            if inflight:
-                return
-            batch = self._take_chunks(ROCM_BATCH_SIZE, inflight)
-            if batch:
+            # A batch shares one future (and model lease) across its speakers.
+            for _ in range(self.parallelism - len(set(inflight.values()))):
+                batch = self._take_chunks(ROCM_BATCH_SIZE, inflight)
+                if not batch:
+                    break
                 future = loop.run_in_executor(executor, self._transcribe_batch, batch)
                 inflight.update((entry.user_id, future) for _, entry in batch)
                 future.add_done_callback(self._wake_worker)
@@ -1201,6 +1214,8 @@ class TranscribingVoiceClient(discord.VoiceClient):
         self.finishing = None
         self._rtp_key = None
         self._rtp_cipher = None
+        self._packet_lock = threading.Lock()
+        self._packet_batch = None
         self._receiving = False
         return VoiceConnectionState(self, hook=self._voice_event)
 
@@ -1255,6 +1270,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 "`pacman -S opus`, `apt install libopus0`, or `brew install opus`) and restart the bot."
             ) from error
         self.recording = Recording(self.channel, model_name, language=language, vad=vad)
+        self.recording.on_stream_available = self._retry_buffered_speaker
         self._next_keepalive = 0.0
         self._keepalive_counter = 0
         self._recording_tick()
@@ -1327,7 +1343,26 @@ class TranscribingVoiceClient(discord.VoiceClient):
         received_at = self.loop.time()
         recording = self.recording
         if recording is not None and len(packet) >= 32 and packet[0] >> 6 == 2 and packet[1] & 0x7F == 120:
-            self.loop.call_soon_threadsafe(self._decode, recording, packet, received_at)
+            with self._packet_lock:
+                batch = self._packet_batch
+                if batch is None:
+                    batch = self._packet_batch = []
+                    self.loop.call_soon_threadsafe(self._decode_packets, batch)
+                batch.append((recording, packet, received_at))
+                if len(batch) == RTP_DISPATCH_BATCH:
+                    self._packet_batch = None
+
+    def _decode_packets(self, batch):
+        # Detach before decoding: the socket reader can enqueue the next batch
+        # concurrently and never waits for authentication or Opus processing.
+        with self._packet_lock:
+            if self._packet_batch is batch:
+                self._packet_batch = None
+        for recording, packet, received_at in batch:
+            try:
+                self._decode(recording, packet, received_at)
+            except Exception:
+                log.exception("Unexpected voice packet decode failure")
 
     def _decode(self, recording, packet, received_at):
         if (recording is None or recording is not self.recording or not self.is_connected()
@@ -1414,6 +1449,9 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 speaker.highest_sequence = sequence
             else:
                 recording.rtp_reordered += 1
+        if not speaker.jitter and sequence == (last + 1) % 65536:
+            self._decode_frame(recording, speaker, sequence, timestamp, opus, received_at)
+            return
         speaker.jitter[sequence] = (timestamp, opus, received_at)
         self._release_contiguous(recording, speaker)
         if not speaker.jitter:
@@ -1530,6 +1568,21 @@ class TranscribingVoiceClient(discord.VoiceClient):
         if recording.ready_to_push(speaker):
             self._flush(speaker, endpoint=False)
 
+    def _retry_buffered_speaker(self, recording, user_id):
+        """Release ready PCM without waiting for another packet or pause tick."""
+        if recording is not self.recording or user_id in recording.excluded:
+            return
+        for speaker in self.speakers.values():
+            if speaker.user_id == user_id and speaker.pcm:
+                self._flush_if_ready(recording, speaker, self.loop.time())
+                return
+
+    def _flush_if_ready(self, recording, speaker, now):
+        if now - speaker.last_audio >= recording.pause_seconds:
+            self._flush(speaker, force=True)
+        elif recording.ready_to_push(speaker):
+            self._flush(speaker, endpoint=False)
+
     def _recording_tick(self):
         recording = self.recording
         if recording is None:
@@ -1550,13 +1603,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                 self._prune_levels(speaker, now)
                 if not (speaker.pcm or speaker.streaming):
                     continue
-                idle = now - speaker.last_audio
-                if idle >= recording.pause_seconds:
-                    self._flush(speaker, force=True)
-                elif recording.ready_to_push(speaker):
-                    # Retry a chunk that backpressure held back once the
-                    # speaker's previous chunk has been transcribed.
-                    self._flush(speaker, endpoint=False)
+                self._flush_if_ready(recording, speaker, now)
         finally:
             # A failure in one flush must not stop checking for later pauses.
             self.timer = self.loop.call_later(PAUSE_CHECK_SECONDS, self._recording_tick)
@@ -1597,6 +1644,7 @@ class TranscribingVoiceClient(discord.VoiceClient):
                     speaker.decoder = None
                     self._clear_levels(speaker)
             finally:
+                recording.on_stream_available = None
                 self.recording = None
                 self._rtp_cipher = self._rtp_key = None
                 self.finishing = self.loop.create_task(recording.finish())
