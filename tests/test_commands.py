@@ -17,7 +17,7 @@ from vcbot.transcription import LevelWindow
 
 
 class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
-    async def test_owner_has_normal_prefix_and_other_users_can_only_mention_tts(self):
+    async def test_owner_has_normal_prefix_and_other_users_must_mention_public_commands(self):
         client = SimpleNamespace(user=SimpleNamespace(id=123))
         with patch.object(app, "COMMAND_PREFIX", "!?"):
             for author, text, expected in (
@@ -25,6 +25,13 @@ class CommandRoutingTests(unittest.IsolatedAsyncioTestCase):
                 (456, "!?tts hello", []),
                 (456, "<@123> !?tts hello", "<@123> !?"),
                 (456, "<@!123>!?tts", "<@!123>!?"),
+                (456, "<@123> !?log 5", "<@123> !?"),
+                (456, "<@!123>!?rolling", "<@!123>!?"),
+                (456, "<@123> !?rolling 10", "<@123> !?"),
+                (456, "!?log 5", []),
+                (456, "!?rolling", []),
+                (456, "<@123> !?logger", []),
+                (456, "<@123> !?rollingx", []),
                 (456, "<@123> !?ttsx", []),
                 (456, "<@123> !?record", []),
                 (456, "<@321> !?tts hello", []),
@@ -452,6 +459,14 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.voice.recording.set_vad.assert_called_once_with(True)
         self.assertTrue(app.vad_default)
         self.ctx.send.assert_awaited_once_with("VAD on for the current recording.")
+
+    async def test_public_transcripts_ignore_owner_remote_history(self):
+        self.ctx.author = SimpleNamespace(id=2)
+        app.last_recorded_channel[10] = 42
+        for command in ("log", "rolling"):
+            with self.subTest(command=command), patch.object(app, "transcript_tail", return_value=None) as tail:
+                await self.invoke_command(command, 3)
+                tail.assert_called_once_with(10, 3, None)
 
     async def test_log_uses_last_remote_channel_and_suppresses_mentions(self):
         app.last_recorded_channel[10] = 42

@@ -193,7 +193,10 @@ reports how much audio could not be queued for WAV. Affected sessions are marked
 You can also type these commands as regular Discord messages. Chat replies, including help and transcript
 attachments, are visible in the conversation before being deleted after
 about 20 seconds. Only the signed-in account can run commands directly;
-other users can invoke `@mention >tts ...`.
+other users can mention that account to run `@user >tts hello`, `@user >log 10`,
+or `@user >rolling 15`. Public transcript commands use the current server's
+voice connection or the matching private call. Without a local connection,
+they look only in the current chat's recording history.
 
 | Command | What it does |
 | --- | --- |

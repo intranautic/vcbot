@@ -75,8 +75,11 @@ COMMAND_PREFIX = config.settings.prefix
 def command_prefix(client, message):
     if message.author.id == client.user.id and message.content.startswith(COMMAND_PREFIX):
         return COMMAND_PREFIX
-    # Only expose the exact TTS command after a mention of this account.
-    mention = re.match(rf"<@!?{client.user.id}>\s*{re.escape(COMMAND_PREFIX)}(?=tts(?:\s|$))", message.content)
+    # Only expose exact public command names after a mention of this account.
+    mention = re.match(
+        rf"<@!?{client.user.id}>\s*{re.escape(COMMAND_PREFIX)}(?=(?:tts|log|rolling)(?:\s|$))",
+        message.content,
+    )
     return mention.group() if mention else []
 
 
@@ -211,7 +214,7 @@ class PlaybackQueue:
 
 
 def remote_voice_in_context(ctx):
-    # Mentioned TTS can only use a connection local to the conversation.
+    # Public commands can only use a connection local to the conversation.
     if isinstance(ctx, TerminalContext) or ctx.author.id != ctx.bot.user.id:
         return None
     voice = remote_voice_clients.get(ctx.channel.id)
@@ -1614,7 +1617,9 @@ def conversation_recording(ctx):
     voice = conversation_voice(ctx)
     channel_id = getattr(getattr(voice, "channel", None), "id", None)
     if channel_id is None:
-        channel_id = last_recorded_channel.get(ctx.channel.id, ctx.channel.id)
+        channel_id = ctx.channel.id
+        if ctx.author.id == ctx.bot.user.id:
+            channel_id = last_recorded_channel.get(channel_id, channel_id)
     return channel_id, None
 
 
