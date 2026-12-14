@@ -9,12 +9,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from prompt_toolkit.history import FileHistory
+from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Horizontal, VerticalScroll
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.theme import BUILTIN_THEMES
-from textual.widgets import Button, Footer, Input, Static, TextArea
+from textual.widgets import Button, Footer, Input, Static, TextArea, Tree
 from textual.widgets.text_area import Selection
 
 from .terminal import NO_CHANNEL, Terminal, clean_output
@@ -131,9 +132,12 @@ class LiveConsole(App):
         ("f2", "toggle_pause", "Pause/Resume"),
         ("f3", "skip_track", "Skip"),
         ("f4", "clear_queue", "Clear queue"),
+        ("f5", "toggle_explorer", "Explorer"),
     ]
     CSS = """
     #gateway, #context { height: auto; padding: 0 1; }
+    #explorer { width: 32%; max-width: 42; border: round $primary; }
+    #explorer:focus { border: round $accent; }
     #dashboard { height: auto; max-height: 45%; border: round $primary; padding: 0 1; }
     #dashboard Static { height: auto; }
     #output { height: 1fr; border: round $primary; }
@@ -184,14 +188,20 @@ class LiveConsole(App):
     def compose(self) -> ComposeResult:
         yield Static("Discord: Connecting…", id="gateway", markup=False)
         yield Static(id="context", markup=False)
-        with VerticalScroll(id="dashboard") as dashboard:
-            dashboard.border_title = "Voice and recording"
-            yield Static(id="voice", markup=False)
-            yield Static(id="levels", markup=False)
-        output = OutputLog()
-        output.border_title = "Command replies and live output"
-        output.border_subtitle = "Drag to select · Ctrl+C to copy"
-        yield output
+        with Horizontal():
+            explorer = Tree("/", id="explorer")
+            explorer.show_root = False
+            explorer.border_title = "Voice explorer"
+            yield explorer
+            with Vertical():
+                with VerticalScroll(id="dashboard") as dashboard:
+                    dashboard.border_title = "Voice and recording"
+                    yield Static(id="voice", markup=False)
+                    yield Static(id="levels", markup=False)
+                output = OutputLog()
+                output.border_title = "Command replies and live output"
+                output.border_subtitle = "Drag to select · Ctrl+C to copy"
+                yield output
         with Horizontal(id="command-bar"):
             yield CommandInput()
             yield Button("Copy", id="copy-log", tooltip="Copy selected console output")
@@ -206,10 +216,54 @@ class LiveConsole(App):
                 self.notify("Drag across the output to select text first.")
 
     async def on_mount(self):
+        root = self.query_one(Tree).root
+        for entry in await self.commands.tree.entries(()):
+            root.add({"guilds": "Guilds", "dms": "DMs"}[entry.kind], data=(entry,))
+        root.expand()
         self.query_one(Input).focus()
-        self.write_reply("Use :ls / :cd to browse, :use to select a command channel, and :quit to exit.")
+        self.write_reply("Tab: browse · Enter: select · :use · :quit")
         await self.refresh_status()
         self.set_interval(1, self.refresh_status)
+
+    def action_toggle_explorer(self):
+        explorer = self.query_one(Tree)
+        explorer.display = not explorer.display
+        (explorer if explorer.display else self.query_one(Input)).focus()
+
+    def on_tree_node_expanded(self, event: Tree.NodeExpanded):
+        node = event.node
+        if not node.data or node.data[-1].channel is not None:
+            return
+        node.remove_children()
+        if not self.bot.is_ready():
+            node.add_leaf("Connecting… reopen when ready")
+            return
+        node.add_leaf("Loading…")
+        self.run_worker(self.load_directory(node), group=f"directory-{node.id}", exclusive=True)
+
+    async def load_directory(self, node):
+        try:
+            entries = await self.commands.tree.entries(node.data, refresh=True)
+        except ValueError as error:
+            node.remove_children()
+            node.add_leaf(Text(clean_output(error)))
+            return
+        node.remove_children()
+        if not entries:
+            node.add_leaf("(empty)")
+        for entry in entries:
+            add = node.add_leaf if entry.channel is not None else node.add
+            add(Text(clean_output(entry.name)), data=(*node.data, entry))
+
+    def on_tree_node_selected(self, event: Tree.NodeSelected):
+        path = event.node.data
+        if not path or path[-1].channel is None:
+            return
+        target = "/".join(str(entry.id) if entry.id is not None else entry.kind for entry in path)
+        field = self.query_one(Input)
+        field.value = f"join /{target}"
+        field.cursor_position = len(field.value)
+        field.focus()
 
     def write_reply(self, text):
         self.query_one(OutputLog).write(clean_output(text))

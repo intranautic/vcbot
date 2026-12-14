@@ -7,8 +7,9 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
+import discord
 from textual import events
-from textual.widgets import Input, Static
+from textual.widgets import Input, Static, Tree
 
 from vcbot import main
 from vcbot.terminal import run_terminal
@@ -20,6 +21,48 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         state_dir = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, XDG_STATE_HOME=state_dir))
+
+    async def test_explorer_previews_a_join_by_id_without_connecting(self):
+        channel = Mock(id=30, category_id=20, user_limit=0)
+        channel.name = "[red]Lounge"
+        guild = SimpleNamespace(id=10, name="Server", me=object(), voice_channels=[channel],
+                                categories=[SimpleNamespace(id=20, name="Voice")])
+        bot = Mock(voice_clients=[], guilds=[guild], latency=0)
+        bot.get_guild.return_value = guild
+        app = LiveConsole(bot, ">")
+        with patch.object(app, "refresh_status"):
+            async with app.run_test() as pilot:
+                self.assertTrue(app.query(Tree))
+                tree = app.query_one(Tree)
+                tree.focus()
+                await pilot.press("home", "enter", "down", "enter", "down", "enter", "down")
+                self.assertEqual(tree.cursor_node.label.plain, channel.name)
+                await pilot.press("enter")
+                field = app.query_one(Input)
+                self.assertTrue(field.has_focus)
+                self.assertEqual(field.value, "join /guilds/10/20/30")
+                self.assertIs(await app.commands.tree.resolve_join(field.value[5:]), channel)
+                self.assertIsNone(app.command_task)
+                await pilot.press("f5")
+                self.assertFalse(tree.display)
+
+    async def test_explorer_loads_dms_on_demand_and_retries_on_reopen(self):
+        dm = Mock(spec=discord.DMChannel, id=42, recipient=SimpleNamespace(display_name="Sam"))
+        bot = Mock(voice_clients=[], latency=0)
+        error = discord.HTTPException(Mock(status=500, reason="error"), "error")
+        bot.fetch_private_channels = AsyncMock(side_effect=[error, [dm]])
+        app = LiveConsole(bot, ">")
+        with patch.object(app, "refresh_status"):
+            async with app.run_test() as pilot:
+                bot.fetch_private_channels.assert_not_awaited()
+                self.assertTrue(app.query(Tree))
+                tree = app.query_one(Tree)
+                tree.focus()
+                await pilot.press("end", "enter")
+                self.assertIn("could not list", tree.cursor_node.children[0].label.plain)
+                await pilot.press("enter", "enter", "down", "enter")
+                self.assertEqual(app.query_one(Input).value, "join /dms/42")
+                self.assertIs(await app.commands.tree.resolve_join("/dms/42"), dm)
 
     async def test_history_persists_and_restores_the_current_draft(self):
         bot = Mock(voice_clients=[])
@@ -147,6 +190,8 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 send.assert_not_awaited()
 
     async def test_mouse_selection_survives_new_output_and_copies(self):
+        # Keep asyncio diagnostics out of the three-line selection fixture.
+        self.enterContext(patch.object(OutputLog, "begin_capture_print"))
         bot = Mock(voice_clients=[])
         bot.is_ready.return_value = False
         dashboard = LiveConsole(bot, ">")

@@ -127,6 +127,11 @@ It shows gateway latency, voice connection state, playback and queue status,
 and recording backlog and write health. Command replies and live transcript
 output appear in the local log panel. Type `help` or any bot command with or
 without its prefix; `:ls`, `:cd`, and `:use` work as in the plain console.
+Use **F5** to hide or show the voice explorer. Click a folder or use **Tab**
+to focus the tree, **↑/↓** to navigate, and **Enter** to open or close folders.
+Browse **Guilds** by server and category, or open **DMs** for individual and
+group calls. Reopen a folder to refresh it. Selecting a channel fills in a
+`join` command; press **Enter** in the command bar to connect.
 Press Ctrl+Q or enter `:quit` to disconnect and finalize recordings.
 
 Run `vcbot --interactive` in a terminal on Linux, macOS, or Windows to control
