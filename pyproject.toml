@@ -37,6 +37,7 @@ dependencies = [
     "yt-dlp",
     "prompt-toolkit>=3.0.43,<4",
     "textual>=8.2,<9",
+    "kernels==0.19.1"
 ]
 
 [project.optional-dependencies]
