@@ -147,6 +147,11 @@ voice and continues to accept chat commands. Wait for the `vcbot>` prompt, then
 type `help` or any command below, with or without the configured chat prefix.
 Replies and long transcripts are printed in the terminal.
 
+Command history is saved to `~/.local/state/vcbot/command-history` (or
+`$XDG_STATE_HOME/vcbot/command-history`) and shared with the TUI; use Up/Down
+to recall earlier commands. Press Tab to complete commands, browse paths,
+server folder names, and `discover` server names or `--sort`.
+
 ```text
 vcbot> join https://discord.com/channels/<server_id>/<voice_channel_id>
 vcbot> record --language en
@@ -172,9 +177,11 @@ to the root.
 ```
 
 Use a channel ID if several channels have the same name. You can also join
-by full path, such as `>join /dms/Alice`. A successful terminal `join` selects
-the destination for follow-up commands like `>record`. Browsing and failed
-joins leave the selection unchanged.
+by full path, such as `>join /dms/Alice`, or skip `guilds/` at the root, such as
+`>join My Server/Team Calls/Daily Sync`. While browsing a server or one of its
+categories, `>discover` and `>discover --sort` default to that server.
+A successful terminal `join` selects the destination for follow-up commands
+like `>record`. Browsing and failed joins leave the selection unchanged.
 
 Use `:use <channel ID or Discord channel link>` to select a channel directly.
 `:where` shows the selected command channel and `:use clear` clears it.

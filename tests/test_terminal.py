@@ -353,6 +353,8 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.console.channel, team)
         self.assertEqual(self.console.tree.path, "/guilds/My Server")
         team.connect.assert_awaited_once()
+        await self.console.execute(":cd /")
+        self.assertIs(await self.console.tree.resolve_join("My Server/Team Calls/Daily Sync"), team)
 
     async def test_browse_uncached_dms_and_join_by_path_or_id_without_ringing(self):
         recipient = SimpleNamespace(display_name="Alice")
@@ -431,6 +433,37 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("guilds/Test/Text/", complete(":cd guilds/Test/"))
         self.assertIn("guilds/Test/Text/Lobby", complete("join guilds/Test/Text/Lo"))
 
+    async def test_completion_handles_spaces_folders_servers_and_discover_flags(self):
+        root = (Entry("guilds", "guilds"), Entry("dms", "dms"))
+        guilds = (Entry("My Server", "guild", 10),)
+        guild = (Entry("Team Calls", "category", 11),)
+        category = (Entry("Daily Sync", "channel", 12, SimpleNamespace()),)
+        self.console.cache_directory((), root)
+        self.console.cache_directory((root[0],), guilds)
+        self.console.cache_directory((root[0], guilds[0]), guild)
+        self.console.cache_directory((root[0], guilds[0], guild[0]), category)
+        server = SimpleNamespace(id=10, name="My Server")
+        self.bot._connection._guilds[10] = server
+
+        def complete(text):
+            completer = terminal.ConsoleCompleter(self.console)
+            return {completion.text for completion in completer.get_completions(
+                Document(text, len(text)), None
+            )}
+
+        self.assertIn("guilds/", complete("join gu"))
+        self.assertIn("guilds/My Server/", complete(":cd guilds/My"))
+        self.assertIn("guilds/My Server/Team Calls/", complete("join guilds/My Server/"))
+        self.assertIn(
+            "guilds/My Server/Team Calls/Daily Sync",
+            complete("join guilds/My Server/Team Calls/D"),
+        )
+        self.assertIn("My Server", complete("discover My"))
+        self.assertIn("--sort My Server", complete("discover --sort My"))
+        self.assertIn("--sort", complete("discover --"))
+        self.assertIn("servers", complete("list s"))
+        self.assertIn("dms", complete("list d"))
+
     async def test_completion_favorites_reuse_an_mtime_checked_cache(self):
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(app.config, "settings", replace(app.config.settings, recordings_dir=root)))
@@ -453,6 +486,41 @@ class TerminalTests(unittest.IsolatedAsyncioTestCase):
             with patch.object(terminal, "PromptSession", return_value=session):
                 await asyncio.wait_for(self.console.run(), timeout=5)
         self.assertIn("Pong!", self.output.getvalue())
+
+    async def test_prompt_history_persists_in_the_shared_state_file(self):
+        root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, {"XDG_STATE_HOME": str(root)}))
+        captured = {}
+        session_class = terminal.PromptSession
+        with create_pipe_input() as pipe:
+            def session_factory(**kwargs):
+                captured.update(kwargs)
+                return session_class(input=pipe, output=DummyOutput(), **kwargs)
+
+            pipe.send_text("ping\n:quit\n")
+            with patch.object(terminal, "PromptSession", side_effect=session_factory):
+                await asyncio.wait_for(self.console.run(), timeout=5)
+        path = root / "vcbot" / "command-history"
+        self.assertTrue(path.exists())
+        history = list(terminal.FileHistory(path).load_history_strings())
+        self.assertIn("ping", history)
+        self.assertIn(":quit", history)
+        self.assertIsInstance(captured["history"], terminal.FileHistory)
+
+    async def test_discover_defaults_to_the_currently_browsed_server_and_category(self):
+        guild = SimpleNamespace(id=72, name="My Server", me=self.bot.user, voice_client=None)
+        guild.categories = [SimpleNamespace(id=73, name="Team Calls")]
+        channel = Mock(spec=discord.VoiceChannel, id=76, guild=guild, category_id=73, user_limit=0, members=[])
+        channel.name = "Daily Sync"
+        channel.permissions_for.return_value = discord.Permissions(view_channel=True, connect=True)
+        guild.voice_channels = [channel]
+        self.bot._connection._guilds[guild.id] = guild
+        for line in (":cd /guilds/My Server", "discover --sort", ":cd Team Calls", "discover"):
+            await self.console.execute(line)
+        output = self.output.getvalue()
+        self.assertEqual(output.count("**Voice channels in My Server**"), 2)
+        self.assertIn("Daily Sync", output)
+        self.assertIn(">join 72 76", output)
 
     async def test_end_of_input_exits_without_invoking_a_command(self):
         session = Mock(prompt_async=AsyncMock(side_effect=EOFError))

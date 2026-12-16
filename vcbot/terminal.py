@@ -9,8 +9,10 @@ import discord
 from discord.ext import commands
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.history import FileHistory
 from prompt_toolkit.patch_stdout import patch_stdout
 
+from .config import command_history_path
 from .destinations import read_favorites
 from .navigation import VoiceTree
 
@@ -61,9 +63,8 @@ class ConsoleCompleter(Completer):
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
-        head, separator, fragment = text.rpartition(" ")
         try:
-            if not separator:
+            if " " not in text and "\t" not in text:
                 lead = ""
                 base = text
                 if self.console.prefix and text.startswith(self.console.prefix):
@@ -73,17 +74,35 @@ class ConsoleCompleter(Completer):
                     if name.casefold().startswith(base.casefold()):
                         yield Completion(lead + name, start_position=-len(text))
                 return
-            words = head.split()
-            if not words:
+            match = re.match(r"\s*(\S+)[ \t]+(.*)$", text, re.S)
+            if not match:
                 return
-            command = words[-1].removeprefix(self.console.prefix)
+            command = match.group(1).removeprefix(self.console.prefix)
+            fragment = match.group(2)
             if command in (":cd", ":ls"):
                 candidates = self.console.completion_paths(fragment)
             elif command == "join":
                 candidates = self.console.completion_joins(fragment)
-            elif (len(words) >= 2 and words[-2].removeprefix(self.console.prefix) == "favorite"
-                  and command in ("remove", "rm")):
+            elif command == "discover":
+                candidates = self.console.completion_discover(fragment)
+            elif command == "list":
+                candidates = ["dms", "servers"]
+            elif command == "favorite":
+                action, separator, alias_fragment = fragment.partition(" ")
+                if not separator:
+                    return
+                if action not in ("remove", "rm"):
+                    return
                 candidates = self.console.completion_favorites(at=False)
+                start = -len(alias_fragment)
+                folded = alias_fragment.casefold()
+                seen = set()
+                for candidate in candidates:
+                    if candidate in seen or not candidate.casefold().startswith(folded):
+                        continue
+                    seen.add(candidate)
+                    yield Completion(candidate, start_position=start)
+                return
             else:
                 return
             seen = set()
@@ -110,9 +129,22 @@ class Terminal:
         self._prefetched = set()
         self._prefetch_tasks = {}
 
+    def prepare_history(self):
+        path = command_history_path()
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path.touch(mode=0o600, exist_ok=True)
+        except OSError:
+            pass
+        return FileHistory(path)
+
     async def run(self):
         await self.bot.wait_until_ready()
-        session = PromptSession(completer=ConsoleCompleter(self), complete_while_typing=True)
+        session = PromptSession(
+            completer=ConsoleCompleter(self),
+            complete_while_typing=True,
+            history=self.prepare_history(),
+        )
         try:
             entries = await self.tree.entries(self.tree.cwd)
         except (ValueError, discord.HTTPException):
@@ -121,6 +153,7 @@ class Terminal:
         self.schedule_prefetch(self.tree.cwd, entries)
         self.reply(
             "Browse with :ls, :cd <directory>, and :pwd. Join a listed channel with join <name or ID>.\n"
+            "Tab completes commands, paths, and server names; Up/Down recalls saved history.\n"
             "Other local commands: help, :use <channel ID or link>, :use clear, :where, :quit."
         )
         try:
@@ -271,7 +304,7 @@ class Terminal:
             return []
         try:
             favorites = read_favorites(user.id)
-        except ValueError:
+        except (ValueError, OSError, TypeError):
             return []
         return [f"@{alias}" if at else alias for alias in sorted(favorites, key=str.casefold)]
 
@@ -293,10 +326,33 @@ class Terminal:
 
     def completion_joins(self, fragment):
         candidates = self.completion_paths(fragment)
-        leaves = [candidate for candidate in candidates if not candidate.endswith("/")]
         if "/" not in fragment:
-            leaves += self.completion_favorites()
-        return leaves
+            candidates += self.completion_favorites()
+        return candidates
+
+    def completion_discover(self, fragment):
+        servers = sorted(
+            {guild.name for guild in self.bot.guilds if guild.name},
+            key=str.casefold,
+        )
+        lowered = fragment.casefold()
+        if fragment.startswith("--sort"):
+            remainder = fragment[len("--sort"):]
+            if not remainder:
+                return ["--sort"]
+            if not remainder[0].isspace():
+                return []
+            spacing_len = len(remainder) - len(remainder.lstrip())
+            spacing = remainder[:spacing_len]
+            query = remainder[spacing_len:].casefold()
+            return [
+                f"--sort{spacing}{name}"
+                for name in servers
+                if name.casefold().startswith(query)
+            ]
+        if "--sort".startswith(lowered):
+            return ["--sort"]
+        return [name for name in servers if name.casefold().startswith(lowered)]
 
     def show_channel(self):
         if self.channel is NO_CHANNEL:
@@ -339,12 +395,30 @@ class Terminal:
         self.channel = channel
         self.show_channel()
 
+    def _browsing_guild_id(self):
+        cwd = self.tree.cwd
+        if not cwd:
+            return None
+        if cwd[-1].kind == "guild":
+            return cwd[-1].id
+        if len(cwd) >= 2 and cwd[-1].kind == "category" and cwd[-2].kind == "guild":
+            return cwd[-2].id
+        return None
+
     async def invoke(self, line):
         if line.startswith(self.prefix) and line.split(maxsplit=1)[0] not in self.bot.all_commands:
             line = line[len(self.prefix):].lstrip()
         if not line:
             return
         name, *args = line.split(maxsplit=1)
+        if name == "discover" and not getattr(self.channel, "guild", None):
+            raw = args[0].strip() if args else ""
+            tokens = raw.split()
+            if all(token == "--sort" for token in tokens):
+                guild_id = self._browsing_guild_id()
+                if guild_id is not None:
+                    flag = "--sort " if "--sort" in tokens else ""
+                    line = f"discover {flag}{guild_id}"
         channel = None
         if name == "join" and args and not EXPLICIT_JOIN.match(args[0]):
             target = args[0]

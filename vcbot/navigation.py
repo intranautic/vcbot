@@ -119,9 +119,15 @@ class VoiceTree:
             match = self._match(await self.entries(self.cwd), target, channel=True)
             if match is not None:
                 return match.channel
-        if explicit_path or ("/" in target and self.cwd):
+        if explicit_path or "/" in target:
             folder, _, selector = target.rpartition("/")
-            directory = await self.directory(folder or "/")
+            folder = folder or "/"
+            try:
+                directory = await self.directory(folder)
+            except ValueError:
+                if explicit_path or self.cwd or folder.startswith("/"):
+                    raise
+                directory = await self.directory(f"guilds/{folder}")
             match = self._match(await self.entries(directory), selector, channel=True)
             if match is not None:
                 return match.channel

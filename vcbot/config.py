@@ -10,6 +10,12 @@ from pathlib import Path
 from . import __version__
 
 DEFAULT_VOICE = "en-us"
+
+
+def command_history_path():
+    """Return the shared interactive/TUI prompt history path."""
+    state_dir = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return state_dir / "vcbot" / "command-history"
 VOICE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\+[A-Za-z0-9_-]+)?")
 WHISPER_LANGUAGES = {
     "af": "afrikaans",

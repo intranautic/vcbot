@@ -3,10 +3,8 @@
 import asyncio
 import io
 import logging
-import os
 import sys
 from dataclasses import replace
-from pathlib import Path
 
 from prompt_toolkit.history import FileHistory
 from rich.text import Text
@@ -20,6 +18,7 @@ from textual.widget import Widget
 from textual.widgets import Button, Footer, Input, Static, TextArea, Tree
 from textual.widgets.text_area import Selection
 
+from .config import command_history_path
 from .terminal import NO_CHANNEL, Terminal, clean_output
 from .transcription import LEVEL_WINDOW
 
@@ -93,8 +92,7 @@ class CommandInput(Input):
 
     def __init__(self):
         super().__init__(placeholder="help, :ls, :use <channel>, F2 pause, F3 skip, F4 clear queue", id="command")
-        state_dir = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
-        self.history_path = state_dir / "vcbot" / "command-history"
+        self.history_path = command_history_path()
         self.store = FileHistory(self.history_path)
         try:
             self.entries = list(self.store.load_history_strings())[::-1]
