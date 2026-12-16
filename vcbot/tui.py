@@ -14,7 +14,9 @@ from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import Screen
 from textual.theme import BUILTIN_THEMES
+from textual.widget import Widget
 from textual.widgets import Button, Footer, Input, Static, TextArea, Tree
 from textual.widgets.text_area import Selection
 
@@ -125,6 +127,57 @@ class CommandInput(Input):
         self.draft = ""
 
 
+EXPLORER_MIN_WIDTH = 20
+MAIN_MIN_WIDTH = 24
+DASHBOARD_MIN_HEIGHT = 3
+OUTPUT_MIN_HEIGHT = 3
+
+
+class PaneHandle(Widget):
+    """Draggable divider between two panes."""
+
+    def __init__(self, orientation, *, id=None):
+        super().__init__(id=id)
+        self.orientation = orientation
+        self._dragging = False
+        self._last = None
+
+    def _coordinate(self, event):
+        return event.screen_x if self.orientation == "vertical" else event.screen_y
+
+    def on_mouse_down(self, event: events.MouseDown):
+        if event.button != 1:
+            return
+        self._dragging = True
+        self._last = self._coordinate(event)
+        self.capture_mouse()
+        event.stop()
+
+    def on_mouse_move(self, event: events.MouseMove):
+        if not self._dragging:
+            return
+        current = self._coordinate(event)
+        delta = current - self._last
+        if delta:
+            self._last = current
+            self.app.resize_pane(self.orientation, delta)
+        event.stop()
+
+    def on_mouse_up(self, event: events.MouseUp):
+        if not self._dragging:
+            return
+        self._dragging = False
+        self._last = None
+        self.release_mouse()
+        event.stop()
+
+
+class LiveScreen(Screen):
+    async def _on_resize(self, event: events.Resize):
+        await super()._on_resize(event)
+        self.app.call_after_refresh(self.app._apply_layout)
+
+
 class LiveConsole(App):
     TITLE = "vcbot · Live console"
     BINDINGS = [
@@ -133,14 +186,24 @@ class LiveConsole(App):
         ("f3", "skip_track", "Skip"),
         ("f4", "clear_queue", "Clear queue"),
         ("f5", "toggle_explorer", "Explorer"),
+        Binding("ctrl+left", "narrow_explorer", "Narrow explorer", show=False, priority=True),
+        Binding("ctrl+right", "widen_explorer", "Widen explorer", show=False, priority=True),
+        Binding("ctrl+up", "shrink_dashboard", "Shrink dashboard", show=False, priority=True),
+        Binding("ctrl+down", "grow_dashboard", "Grow dashboard", show=False, priority=True),
     ]
     CSS = """
     #gateway, #context { height: auto; padding: 0 1; }
-    #explorer { width: 32%; max-width: 42; border: round $primary; }
+    #workspace { height: 1fr; }
+    #explorer { width: 32%; min-width: 20; border: round $primary; }
     #explorer:focus { border: round $accent; }
-    #dashboard { height: auto; max-height: 45%; border: round $primary; padding: 0 1; }
+    #explorer-handle { width: 1; height: 100%; background: $primary; }
+    #explorer-handle:hover { background: $accent; }
+    #main-pane { width: 1fr; height: 1fr; }
+    #dashboard { height: 10; min-height: 3; border: round $primary; padding: 0 1; }
     #dashboard Static { height: auto; }
-    #output { height: 1fr; border: round $primary; }
+    #dashboard-handle { width: 100%; height: 1; background: $primary; }
+    #dashboard-handle:hover { background: $accent; }
+    #output { height: 1fr; min-height: 3; border: round $primary; }
     #command-bar { height: auto; }
     #command { width: 1fr; }
     #copy-log { min-width: 8; width: auto; }
@@ -153,12 +216,14 @@ class LiveConsole(App):
         self.register_theme(theme)
         self.theme = theme.name
         self.bot = bot
-        self.commands = Terminal(bot, prefix, reply=self.write_reply)
+        self.commands = Terminal(bot, prefix, reply=self.write_reply, include_unjoinable=True)
         self.command_task = None
         self.stop_task = None
         self.command_name = None
         self.closing = False
         self.drain_task = None
+        self.explorer_fraction = 0.32
+        self.dashboard_fraction = 0.32
 
     async def run_live(self):
         try:
@@ -188,16 +253,18 @@ class LiveConsole(App):
     def compose(self) -> ComposeResult:
         yield Static("Discord: Connecting…", id="gateway", markup=False)
         yield Static(id="context", markup=False)
-        with Horizontal():
+        with Horizontal(id="workspace"):
             explorer = Tree("/", id="explorer")
             explorer.show_root = False
             explorer.border_title = "Voice explorer"
             yield explorer
-            with Vertical():
+            yield PaneHandle("vertical", id="explorer-handle")
+            with Vertical(id="main-pane"):
                 with VerticalScroll(id="dashboard") as dashboard:
                     dashboard.border_title = "Voice and recording"
                     yield Static(id="voice", markup=False)
                     yield Static(id="levels", markup=False)
+                yield PaneHandle("horizontal", id="dashboard-handle")
                 output = OutputLog()
                 output.border_title = "Command replies and live output"
                 output.border_subtitle = "Drag to select · Ctrl+C to copy"
@@ -224,10 +291,70 @@ class LiveConsole(App):
         self.write_reply("Tab: browse · Enter: select · :use · :quit")
         await self.refresh_status()
         self.set_interval(1, self.refresh_status)
+        self.call_after_refresh(self._apply_layout)
+
+    def get_default_screen(self) -> Screen:
+        return LiveScreen(id="_default")
+
+    def _apply_layout(self):
+        try:
+            workspace = self.query_one("#workspace")
+            main_pane = self.query_one("#main-pane")
+            explorer = self.query_one("#explorer")
+            dashboard = self.query_one("#dashboard")
+        except Exception:
+            return
+        workspace_width = workspace.size.width
+        if workspace_width > 0:
+            available = max(1, workspace_width - 1)
+            min_fraction = min(1.0, EXPLORER_MIN_WIDTH / available)
+            max_fraction = max(min_fraction, (available - MAIN_MIN_WIDTH) / available)
+            self.explorer_fraction = min(max(self.explorer_fraction, min_fraction), max_fraction)
+            cells = round(available * self.explorer_fraction)
+            if available < EXPLORER_MIN_WIDTH + MAIN_MIN_WIDTH:
+                cells = min(max(1, cells), max(1, available - 1))
+            explorer.styles.width = cells
+        main_height = main_pane.size.height
+        if main_height > 0:
+            available = max(1, main_height - 1)
+            min_fraction = min(1.0, DASHBOARD_MIN_HEIGHT / available)
+            max_fraction = max(min_fraction, (available - OUTPUT_MIN_HEIGHT) / available)
+            self.dashboard_fraction = min(max(self.dashboard_fraction, min_fraction), max_fraction)
+            cells = round(available * self.dashboard_fraction)
+            if available < DASHBOARD_MIN_HEIGHT + OUTPUT_MIN_HEIGHT:
+                cells = min(max(1, cells), max(1, available - 1))
+            dashboard.styles.height = cells
+
+    def resize_pane(self, orientation, delta):
+        if orientation == "vertical":
+            workspace = self.query_one("#workspace")
+            available = max(1, workspace.size.width - 1)
+            self.explorer_fraction += delta / available
+        elif orientation == "horizontal":
+            main_pane = self.query_one("#main-pane")
+            available = max(1, main_pane.size.height - 1)
+            self.dashboard_fraction += delta / available
+        else:
+            return
+        self._apply_layout()
+
+    def action_narrow_explorer(self):
+        self.resize_pane("vertical", -2)
+
+    def action_widen_explorer(self):
+        self.resize_pane("vertical", 2)
+
+    def action_shrink_dashboard(self):
+        self.resize_pane("horizontal", -2)
+
+    def action_grow_dashboard(self):
+        self.resize_pane("horizontal", 2)
 
     def action_toggle_explorer(self):
         explorer = self.query_one(Tree)
+        handle = self.query_one("#explorer-handle")
         explorer.display = not explorer.display
+        handle.display = explorer.display
         (explorer if explorer.display else self.query_one(Input)).focus()
 
     def on_tree_node_expanded(self, event: Tree.NodeExpanded):
@@ -253,7 +380,8 @@ class LiveConsole(App):
             node.add_leaf("(empty)")
         for entry in entries:
             add = node.add_leaf if entry.channel is not None else node.add
-            add(Text(clean_output(entry.name)), data=(*node.data, entry))
+            label = f"{entry.name} [{entry.status}]" if entry.status else entry.name
+            add(Text(clean_output(label)), data=(*node.data, entry))
 
     def on_tree_node_selected(self, event: Tree.NodeSelected):
         path = event.node.data

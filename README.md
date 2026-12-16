@@ -130,8 +130,15 @@ without its prefix; `:ls`, `:cd`, and `:use` work as in the plain console.
 Use **F5** to hide or show the voice explorer. Click a folder or use **Tab**
 to focus the tree, **↑/↓** to navigate, and **Enter** to open or close folders.
 Browse **Guilds** by server and category, or open **DMs** for individual and
-group calls. Reopen a folder to refresh it. Selecting a channel fills in a
-`join` command; press **Enter** in the command bar to connect.
+group calls. Reopen a folder to refresh it. The explorer lists every cached
+voice and stage channel; channels that are not currently joinable are marked
+`[stage]`, `[full]`, or `[no access]`. Selecting a channel fills in a `join`
+command; press **Enter** in the command bar to connect.
+Drag the divider beside the explorer to resize its width, or drag the divider
+between the dashboard and output log to resize their heights. **Ctrl+←/→**
+resizes the explorer and **Ctrl+↑/↓** resizes the dashboard from the keyboard.
+The layout scales proportionally when the terminal is resized, and **F5**
+remembers the explorer width while hidden.
 Press Ctrl+Q or enter `:quit` to disconnect and finalize recordings.
 
 Run `vcbot --interactive` in a terminal on Linux, macOS, or Windows to control

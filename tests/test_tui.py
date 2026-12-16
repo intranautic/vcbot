@@ -12,6 +12,7 @@ from textual import events
 from textual.widgets import Input, Static, Tree
 
 from vcbot import main
+from vcbot.destinations import explorer_voice_channels
 from vcbot.terminal import run_terminal
 from vcbot.transcription import LevelWindow
 from vcbot.tui import LiveConsole, OutputLog
@@ -45,6 +46,109 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(app.command_task)
                 await pilot.press("f5")
                 self.assertFalse(tree.display)
+
+    async def test_explorer_lists_locked_full_and_stage_channels(self):
+        permissions = SimpleNamespace(view_channel=True, connect=True, move_members=False)
+        no_access = SimpleNamespace(view_channel=False, connect=True, move_members=False)
+        normal = Mock(id=30, category_id=20, user_limit=0, members=[])
+        normal.name = "Normal"
+        normal.permissions_for.return_value = permissions
+        hidden = Mock(id=31, category_id=20, user_limit=0, members=[])
+        hidden.name = "Hidden Voice"
+        hidden.permissions_for.return_value = no_access
+        full = Mock(id=32, category_id=20, user_limit=1, members=[object()])
+        full.name = "Full Voice"
+        full.permissions_for.return_value = permissions
+        stage = SimpleNamespace(
+            id=33, category_id=20, user_limit=0, name="Stage", members=[],
+            type=discord.ChannelType.stage_voice,
+            permissions_for=lambda member: permissions,
+        )
+        guild = SimpleNamespace(
+            id=10, name="Server", me=object(),
+            voice_channels=[normal, hidden, full], stage_channels=[stage],
+            categories=[SimpleNamespace(id=20, name="Voice")],
+        )
+        bot = Mock(voice_clients=[], guilds=[guild], latency=0)
+        bot.get_guild.return_value = guild
+        app = LiveConsole(bot, ">")
+        with patch.object(app, "refresh_status"):
+            async with app.run_test() as pilot:
+                tree = app.query_one(Tree)
+                tree.focus()
+                await pilot.press("home", "enter", "down", "enter", "down", "enter", "down")
+                await pilot.pause()
+                self.assertEqual(tree.cursor_node.label.plain, "Full Voice [full]")
+                await pilot.press("down")
+                self.assertEqual(tree.cursor_node.label.plain, "Hidden Voice [no access]")
+                await pilot.press("enter")
+                self.assertEqual(app.query_one(Input).value, "join /guilds/10/20/31")
+                tree.focus()
+                await pilot.press("down")
+                self.assertEqual(tree.cursor_node.label.plain, "Normal")
+                await pilot.press("down")
+                self.assertEqual(tree.cursor_node.label.plain, "Stage [stage]")
+        orphaned_stage = SimpleNamespace(id=33, type=discord.ChannelType.stage_voice)
+        orphaned = SimpleNamespace(
+            me=None, voice_channels=[normal], stage_channels=[orphaned_stage],
+        )
+        listed = list(explorer_voice_channels(orphaned))
+        self.assertEqual([(channel.id, status) for channel, status in listed], [(30, None), (33, "stage")])
+
+    async def test_explorer_and_dashboard_layout_can_be_resized(self):
+        channel = Mock(id=30, category_id=None, user_limit=0)
+        channel.name = "General"
+        guild = SimpleNamespace(
+            id=10, name="Server", me=object(), voice_channels=[channel],
+            stage_channels=[], categories=[],
+        )
+        bot = Mock(voice_clients=[], guilds=[guild], latency=0)
+        bot.get_guild.return_value = guild
+        app = LiveConsole(bot, ">")
+        with patch.object(app, "refresh_status"):
+            async with app.run_test(size=(120, 40)) as pilot:
+                await pilot.pause()
+                tree = app.query_one("#explorer")
+                dashboard = app.query_one("#dashboard")
+                handle = app.query_one("#explorer-handle")
+                initial_width = tree.size.width
+                initial_height = dashboard.size.height
+                self.assertGreater(initial_height, 3)
+
+                tree.focus()
+                await pilot.press("ctrl+right")
+                await pilot.pause()
+                self.assertGreater(tree.size.width, initial_width)
+                for _ in range(4):
+                    await pilot.press("ctrl+right")
+                await pilot.pause()
+                self.assertGreater(tree.size.width, 42)
+
+                await pilot.press("ctrl+down")
+                await pilot.pause()
+                self.assertGreater(dashboard.size.height, initial_height)
+                await pilot.press("ctrl+up")
+                await pilot.pause()
+                self.assertEqual(dashboard.size.height, initial_height)
+
+                before_drag = tree.size.width
+                stop = lambda: None
+                handle.on_mouse_down(SimpleNamespace(button=1, screen_x=10, screen_y=0, stop=stop))
+                handle.on_mouse_move(SimpleNamespace(screen_x=14, screen_y=0, stop=stop))
+                handle.on_mouse_up(SimpleNamespace(screen_x=14, screen_y=0, stop=stop))
+                await pilot.pause()
+                self.assertGreater(tree.size.width, before_drag)
+
+                before_resize = tree.size.width
+                await pilot.resize_terminal(160, 40)
+                await pilot.pause()
+                await pilot.pause()
+                self.assertGreater(tree.size.width, before_resize)
+
+                await pilot.press("f5")
+                await pilot.pause()
+                self.assertFalse(tree.display)
+                self.assertFalse(handle.display)
 
     async def test_explorer_loads_dms_on_demand_and_retries_on_reopen(self):
         dm = Mock(spec=discord.DMChannel, id=42, recipient=SimpleNamespace(display_name="Sam"))

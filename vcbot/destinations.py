@@ -3,6 +3,8 @@
 import json
 import re
 
+import discord
+
 from . import config
 from .files import atomic_write_text
 
@@ -20,6 +22,39 @@ def joinable_voice_channels(guild):
             if not permissions.move_members and member not in members:
                 continue
         yield channel
+
+
+def _channel_statuses(guild, channel):
+    statuses = []
+    if (
+        isinstance(channel, discord.StageChannel)
+        or getattr(channel, "type", None) == discord.ChannelType.stage_voice
+    ):
+        statuses.append("stage")
+    member = guild.me
+    if member is None:
+        return statuses
+    permissions = channel.permissions_for(member)
+    if not (permissions.view_channel and permissions.connect):
+        statuses.append("no access")
+    else:
+        members = channel.members
+        if channel.user_limit and len(members) >= channel.user_limit:
+            if not permissions.move_members and member not in members:
+                statuses.append("full")
+    return statuses
+
+
+def explorer_voice_channels(guild):
+    """List cached voice and stage channels with non-joinable reasons."""
+    stage_channels = getattr(guild, "stage_channels", ())
+    try:
+        stage_channels = list(stage_channels)
+    except TypeError:
+        stage_channels = []
+    for channel in [*guild.voice_channels, *stage_channels]:
+        statuses = _channel_statuses(guild, channel)
+        yield channel, ", ".join(statuses) or None
 
 
 def favorite_name(alias):

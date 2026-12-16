@@ -99,11 +99,11 @@ class ConsoleCompleter(Completer):
 
 
 class Terminal:
-    def __init__(self, bot, prefix, *, reply=write_reply):
+    def __init__(self, bot, prefix, *, reply=write_reply, include_unjoinable=False):
         self.bot = bot
         self.prefix = prefix
         self.channel = NO_CHANNEL
-        self.tree = VoiceTree(bot)
+        self.tree = VoiceTree(bot, include_unjoinable=include_unjoinable)
         self.reply = reply
         self._dir_cache = {}
         self._command_names = None

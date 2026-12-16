@@ -4,7 +4,7 @@ from dataclasses import dataclass, replace
 
 import discord
 
-from .destinations import joinable_voice_channels
+from .destinations import explorer_voice_channels, joinable_voice_channels
 
 
 @dataclass(frozen=True, slots=True)
@@ -14,11 +14,13 @@ class Entry:
     id: int | None = None
     channel: discord.abc.Messageable | None = None
     via_id: bool = False
+    status: str | None = None
 
 
 class VoiceTree:
-    def __init__(self, bot):
+    def __init__(self, bot, *, include_unjoinable=False):
         self.bot = bot
+        self.include_unjoinable = include_unjoinable
         self.cwd = ()
         self.private_channels = None
 
@@ -61,7 +63,12 @@ class VoiceTree:
             guild = self.bot.get_guild(guild_id)
             if guild is None:
                 raise ValueError("That server is no longer available. Use :cd /guilds to choose another.")
-            channels = list(joinable_voice_channels(guild))
+            if self.include_unjoinable:
+                channel_statuses = list(explorer_voice_channels(guild))
+            else:
+                channel_statuses = [(channel, None) for channel in joinable_voice_channels(guild)]
+            channels = [channel for channel, _ in channel_statuses]
+            statuses = {channel.id: status for channel, status in channel_statuses}
             if node.kind == "guild":
                 categories = {channel.category_id for channel in channels}
                 entries = [Entry(category.name, "category", category.id) for category in guild.categories
@@ -71,7 +78,7 @@ class VoiceTree:
                 entries = []
                 category_id = node.id
             entries.extend(
-                Entry(channel.name, "channel", channel.id, channel)
+                Entry(channel.name, "channel", channel.id, channel, status=statuses.get(channel.id))
                 for channel in channels if channel.category_id == category_id
             )
         return sorted(entries, key=lambda entry: (entry.channel is not None, entry.name.casefold(), entry.id or 0))
