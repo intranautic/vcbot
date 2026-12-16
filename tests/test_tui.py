@@ -95,6 +95,33 @@ class LiveConsoleTests(unittest.IsolatedAsyncioTestCase):
         listed = list(explorer_voice_channels(orphaned))
         self.assertEqual([(channel.id, status) for channel, status in listed], [(30, None), (33, "stage")])
 
+    async def test_explorer_sorts_channels_by_population(self):
+        channels = []
+        for channel_id, (name, population) in enumerate(
+            [("Alpha", 0), ("Bravo", 2), ("Charlie", 1), ("Delta", 2)], start=30,
+        ):
+            channel = Mock(id=channel_id, category_id=20, user_limit=0, members=[object()] * population)
+            channel.name = name
+            channels.append(channel)
+        guild = SimpleNamespace(
+            id=10, name="Server", me=object(), voice_channels=channels,
+            categories=[SimpleNamespace(id=20, name="Voice")],
+        )
+        bot = Mock(voice_clients=[], guilds=[guild], latency=0)
+        bot.get_guild.return_value = guild
+        app = LiveConsole(bot, ">")
+        with patch.object(app, "refresh_status"):
+            async with app.run_test() as pilot:
+                tree = app.query_one(Tree)
+                tree.focus()
+                await pilot.press("home", "enter", "down", "enter", "down", "enter", "down")
+                await pilot.pause()
+                labels = []
+                for _ in channels:
+                    labels.append(tree.cursor_node.label.plain)
+                    await pilot.press("down")
+                self.assertEqual(labels, ["Bravo", "Delta", "Charlie", "Alpha"])
+
     async def test_explorer_and_dashboard_layout_can_be_resized(self):
         channel = Mock(id=30, category_id=None, user_limit=0)
         channel.name = "General"

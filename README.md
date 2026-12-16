@@ -132,7 +132,8 @@ to focus the tree, **↑/↓** to navigate, and **Enter** to open or close folde
 Browse **Guilds** by server and category, or open **DMs** for individual and
 group calls. Reopen a folder to refresh it. The explorer lists every cached
 voice and stage channel; channels that are not currently joinable are marked
-`[stage]`, `[full]`, or `[no access]`. Selecting a channel fills in a `join`
+`[stage]`, `[full]`, or `[no access]`. Channels within each category are sorted
+by current population, most members first. Selecting a channel fills in a `join`
 command; press **Enter** in the command bar to connect.
 Drag the divider beside the explorer to resize its width, or drag the divider
 between the dashboard and output log to resize their heights. **Ctrl+←/→**

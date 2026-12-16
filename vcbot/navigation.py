@@ -81,7 +81,19 @@ class VoiceTree:
                 Entry(channel.name, "channel", channel.id, channel, status=statuses.get(channel.id))
                 for channel in channels if channel.category_id == category_id
             )
+        if self.include_unjoinable:
+            return sorted(entries, key=self._explorer_sort_key)
         return sorted(entries, key=lambda entry: (entry.channel is not None, entry.name.casefold(), entry.id or 0))
+
+    @staticmethod
+    def _explorer_sort_key(entry):
+        if entry.channel is None:
+            return (0, 0, entry.name.casefold(), entry.id or 0)
+        try:
+            population = len(entry.channel.members)
+        except (AttributeError, TypeError):
+            population = 0
+        return (1, -population, entry.name.casefold(), entry.id or 0)
 
     @staticmethod
     def _match(entries, selector, *, channel=False):
